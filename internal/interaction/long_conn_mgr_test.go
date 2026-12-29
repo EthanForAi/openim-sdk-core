@@ -530,16 +530,14 @@ func TestDispatch_BrokenConnectionIsClosedAndTheRequestRetried(t *testing.T) {
 		return errors.New("broken pipe")
 	}
 	m := f.request(constant.SendMsg).Message
-	if _, err := f.c.writeBinaryMsgAndRetry(&m); err != nil {
+	if _, _, err := f.c.writeBinaryMsgAndRetry(&m); err != nil {
 		t.Fatal(err)
 	}
 	assertEqual(t, "closes, writes", []int{f.conn.closes, len(f.conn.writes)}, []int{1, 1})
 }
 
-// KNOWN ISSUE, current behavior. When the connection is lost while a request waits for its answer, the request still
-// waits for the full 10 s, and because requests are sent one after another, everything behind it waits too, even
-// after a successful reconnect. Right behavior: end the waiting request as soon as its connection is lost.
-func TestKnownIssue_LostAnswerBlocksAllLaterRequests(t *testing.T) {
+// Requests are sent one after another, so a request whose answer is lost must not hold up the others.
+func TestDispatch_LostConnectionEndsTheWaitForTheAnswer(t *testing.T) {
 	f := newConnFixture(t).connected()
 	written := make(chan GeneralWsReq, 2)
 	f.conn.write = func(_ int, data []byte) error {
@@ -552,20 +550,41 @@ func TestKnownIssue_LostAnswerBlocksAllLaterRequests(t *testing.T) {
 	first, second := f.request(constant.PullMsgByRange), f.request(constant.SendMsg)
 	f.c.send <- first
 	f.c.send <- second
-	lost := recvOrFail(t, written, "the first request")
+	recvOrFail(t, written, "the first request")
 	_ = f.c.close() // the connection is gone, and its answer with it
 	f.connected()   // reconnected
-	time.Sleep(80 * time.Millisecond)
-	assertEqual(t, "answers, further requests", []int{len(first.Resp), len(written)}, []int{0, 0})
-
-	answer := func(req GeneralWsReq) {
-		if err := f.c.Syncer.NotifyResp(f.ctx, GeneralWsResp{MsgIncr: req.MsgIncr}); err != nil {
-			t.Error(err)
-		}
+	assertEqual(t, "answer to the first request", recvOrFail(t, first.Resp, "the first answer").ErrCode, sdkerrs.NetworkTimeoutError)
+	req := recvOrFail(t, written, "the second request")
+	if err := f.c.Syncer.NotifyResp(f.ctx, GeneralWsResp{MsgIncr: req.MsgIncr, Data: []byte("stored")}); err != nil {
+		t.Error(err)
 	}
-	answer(lost)
-	answer(recvOrFail(t, written, "the second request"))
-	recvOrFail(t, second.Resp, "the second answer")
+	assertEqual(t, "answer to the second request", string(recvOrFail(t, second.Resp, "the second answer").Data), "stored")
+	f.cancel()
+	recvOrFail(t, done, "the end of the write loop")
+}
+
+// The server may have stored the message before the connection was lost. The sender looks for it in the local database
+// after the timeout, so it must not be told before the reconnected session had a chance to synchronize.
+func TestDispatch_SenderOfALostMessageWaitsWithoutBlockingOthers(t *testing.T) {
+	f := newConnFixture(t).connected()
+	written := make(chan GeneralWsReq, 2)
+	f.conn.write = func(_ int, data []byte) error {
+		req, err := decodeReq(data, true)
+		written <- req
+		return err
+	}
+	done := make(chan struct{})
+	go func() { defer close(done); f.c.writePump(f.ctx) }()
+	message, sync := f.request(constant.SendMsg), f.request(constant.GetNewestSeq)
+	f.c.send <- message
+	recvOrFail(t, written, "the message")
+	_ = f.c.close()
+	f.connected()
+	f.c.send <- sync
+	assertEqual(t, "next request", recvOrFail(t, written, "the sync request").ReqIdentifier, constant.GetNewestSeq)
+	time.Sleep(50 * time.Millisecond)
+	assertEqual(t, "answers to the message", len(message.Resp), 0)
+	_ = f.c.close()
 	f.cancel()
 	recvOrFail(t, done, "the end of the write loop")
 }
@@ -713,7 +732,9 @@ func TestHandleMessage_BrokenFrames(t *testing.T) {
 	gz, _ := NewGzipCompressor().Compress([]byte("not gob"))
 	wantCode(t, f.c.handleMessage([]byte("not gzip")), sdkerrs.MsgDeCompressionError)
 	wantCode(t, f.c.handleMessage(gz), sdkerrs.MsgDecodeBinaryWsError)
-	wantCode(t, f.c.handleMessage(frameOf(t, GeneralWsResp{ReqIdentifier: 9999})), sdkerrs.MsgBinaryTypeNotSupportError)
+	if err := f.c.handleMessage(frameOf(t, GeneralWsResp{ReqIdentifier: 9999})); err != nil {
+		t.Fatalf("a request type of a newer server must be skipped: %v", err)
+	}
 	f.c.IsCompression = false
 	wantCode(t, f.c.handleMessage([]byte("not gob")), sdkerrs.MsgDecodeBinaryWsError)
 }
@@ -785,6 +806,8 @@ func TestConnect_TokenErrorsStopReconnecting(t *testing.T) {
 			wantCode(t, err, code)
 			assertEqual(t, "reported codes", f.apiErr.list(), []int{code})
 			assertEqual(t, "status", f.c.GetConnectionStatus(), Closed)
+			f.expectEvents("connecting")
+			assertEqual(t, "further callbacks", len(f.events.ch), 0) // the token callbacks report it
 		})
 	}
 }
@@ -803,18 +826,20 @@ func TestConnect_OtherServerErrorsAreRetried(t *testing.T) {
 	}
 }
 
-// KNOWN ISSUE, current behavior. When the gateway or a proxy answers the handshake with an error that is not about
-// the token, the app only sees OnConnecting, again and again. Right behavior: OnConnectFailed after every failed attempt.
-func TestKnownIssue_RejectedHandshakeIsNotReportedToTheApp(t *testing.T) {
-	f := newConnFixture(t)
-	f.conn.dial = func(int) (*http.Response, error) {
-		return httpResp(200, `{"errCode":1602,"errMsg":"limit"}`), errors.New("bad handshake")
+func TestConnect_RejectedHandshakeIsReportedToTheApp(t *testing.T) {
+	for body, code := range map[string]int{
+		`{"errCode":1602,"errMsg":"limit"}`: 1602, "<html>502</html>": sdkerrs.NetworkError, "": sdkerrs.NetworkError, "{}": sdkerrs.NetworkError,
+	} {
+		t.Run(body, func(t *testing.T) {
+			f := newConnFixture(t)
+			f.conn.dial = func(int) (*http.Response, error) { return httpResp(200, body), errors.New("bad handshake") }
+			if again, err := f.c.reConn(f.ctx, new(int)); !again || err == nil {
+				t.Fatalf("reConn = %v, %v, want a retry", again, err)
+			}
+			f.expectEvents("connecting", fmt.Sprintf("failed %d", code))
+			assertEqual(t, "further callbacks", len(f.events.ch), 0)
+		})
 	}
-	if _, err := f.c.reConn(f.ctx, new(int)); err == nil {
-		t.Fatal("want an error")
-	}
-	f.expectEvents("connecting")
-	assertEqual(t, "further callbacks", len(f.events.ch), 0)
 }
 
 func TestConnect_RestoresSubscriptionsBeforeReportingSuccess(t *testing.T) {
@@ -924,20 +949,33 @@ func TestReadLoop_UnknownFrameTypeIsSkipped(t *testing.T) {
 	assertEqual(t, "second event", recvOrFail(t, f.synced, "push").Cmd, constant.CmdPushMsg)
 }
 
-// KNOWN ISSUE, current behavior. A single frame that cannot be decoded, or that has a request type this SDK version does
-// not know, ends the read loop for good. There is no callback and no reconnect, so the app looks online but receives
-// nothing until it is restarted. Right behavior: skip an unknown type, and reconnect after a broken frame.
-func TestKnownIssue_UnexpectedFrameStopsReceivingForGood(t *testing.T) {
-	for name, data := range map[string][]byte{"unknown type": frameOf(t, GeneralWsResp{ReqIdentifier: 3001}), "broken frame": []byte("garbage")} {
-		t.Run(name, func(t *testing.T) {
-			f := newConnFixture(t)
-			f.conn.frames <- connFrame{typ: MessageBinary, data: data}
-			recvOrFail(t, f.startReading(context.Background()), "the end of the read loop")
-			f.expectEvents("connecting", "success")
-			assertEqual(t, "further callbacks, dials", []int{len(f.events.ch), f.conn.dialCount()}, []int{0, 1})
-			assertEqual(t, "reported errors", len(f.apiErr.list()), 0)
-		})
-	}
+// A newer server may send a request type this SDK version does not know.
+func TestReadLoop_GoesOnAfterAnUnexpectedFrame(t *testing.T) {
+	push := frameOf(t, GeneralWsResp{ReqIdentifier: constant.PushMsg, Data: mustMarshal(t, chatPush(testConv, 1))})
+	t.Run("unknown type is skipped", func(t *testing.T) {
+		f := newConnFixture(t)
+		f.startReading(context.Background())
+		f.conn.frames <- connFrame{typ: MessageBinary, data: frameOf(t, GeneralWsResp{ReqIdentifier: 3001})}
+		f.conn.frames <- connFrame{typ: MessageBinary, data: push}
+		f.expectEvents("connecting", "success")
+		assertEqual(t, "sync event", recvOrFail(t, f.synced, "sync").Cmd, constant.CmdConnSuccesss)
+		assertEqual(t, "push", recvOrFail(t, f.synced, "push").Cmd, constant.CmdPushMsg)
+		assertEqual(t, "dials", f.conn.dialCount(), 1)
+	})
+	t.Run("broken frame reconnects", func(t *testing.T) {
+		f := newConnFixture(t)
+		_, wait, _, _ := f.c.sub.getUserOnline([]string{"bob"})
+		f.startReading(context.Background())
+		f.conn.frames <- connFrame{typ: MessageBinary, data: []byte("garbage")}
+		f.expectEvents("connecting", "success", "connecting", "success")
+		assertEqual(t, "sync event", recvOrFail(t, f.synced, "sync").Cmd, constant.CmdConnSuccesss)
+		assertEqual(t, "sync event", recvOrFail(t, f.synced, "sync").Cmd, constant.CmdConnSuccesss)
+		f.conn.frames <- connFrame{typ: MessageBinary, data: push}
+		assertEqual(t, "push", recvOrFail(t, f.synced, "push").Cmd, constant.CmdPushMsg)
+		assertEqual(t, "dials, closes", []int{f.conn.dialCount(), f.conn.closes}, []int{2, 1})
+		assertEqual(t, "waits", f.retry.counts()[0], 1) // no reconnect loop without a pause
+		recvOrFail(t, wait["bob"].Done(), "the end of the pending online query")
+	})
 }
 
 func TestReadLoop_LogoutEndsIt(t *testing.T) {
@@ -993,10 +1031,8 @@ func TestBackground_StopsReadingUntilTheAppReturns(t *testing.T) {
 	assertEqual(t, "dials after returning", f.conn.dialCount(), 2)
 }
 
-// KNOWN ISSUE, current behavior. The wait between two attempts (up to 16 s) cannot be interrupted. When the app goes to
-// the background and returns meanwhile, the old read loop wakes up, ends, and closes the connection that the new loop
-// has already opened. Right behavior: a loop may only close the connection it opened.
-func TestKnownIssue_StaleReadLoopClosesTheNewConnection(t *testing.T) {
+// The app goes to the background and returns while the old read loop waits for its next attempt.
+func TestReadLoop_StaleLoopLeavesTheNewConnectionAlone(t *testing.T) {
 	f := newConnFixture(t)
 	f.conn.dial = func(n int) (*http.Response, error) {
 		if n == 1 {
@@ -1015,7 +1051,33 @@ func TestKnownIssue_StaleReadLoopClosesTheNewConnection(t *testing.T) {
 	}
 	recvOrFail(t, f.startReading(fgCtx), "the end of the old read loop")
 	assertEqual(t, "dials", f.conn.dialCount(), 2)
-	assertEqual(t, "connected after the old loop ended", f.c.IsConnected(), false)
+	assertEqual(t, "connected after the old loop ended", f.c.IsConnected(), true)
+}
+
+type slowRetry struct{ waiting chan struct{} }
+
+func (r slowRetry) GetSleepInterval() time.Duration { close(r.waiting); return time.Hour }
+func (r slowRetry) Reset()                          {}
+
+func TestReadLoop_WaitForTheNextAttemptCanBeInterrupted(t *testing.T) {
+	for _, name := range []string{"logout", "background"} {
+		t.Run(name, func(t *testing.T) {
+			f := newConnFixture(t)
+			f.conn.dial = func(int) (*http.Response, error) { return nil, errors.New("connection refused") }
+			retry := slowRetry{waiting: make(chan struct{})}
+			f.c.reconnectStrategy = retry
+			fgCtx, toBackground := context.WithCancel(context.Background())
+			defer toBackground()
+			done := f.startReading(fgCtx)
+			recvOrFail(t, retry.waiting, "the wait")
+			if name == "logout" {
+				f.cancel()
+			} else {
+				toBackground()
+			}
+			recvOrFail(t, done, "the end of the read loop")
+		})
+	}
 }
 
 // ---- write loop, heartbeat ----
@@ -1190,25 +1252,33 @@ func TestSubscribe_WaitEndsWithTheCallerOrAnUnsubscribe(t *testing.T) {
 	}
 }
 
-// KNOWN ISSUE, current behavior. When the server answers a subscription with an error, the error is dropped and the
-// users stay marked as pending. The caller waits for the full 5 s, and later queries for these users send nothing and
-// wait 5 s too, until the next reconnect. Right behavior: fail at once and send a new request next time.
-func TestKnownIssue_RejectedSubscriptionIsNeverSentAgain(t *testing.T) {
+func TestSubscribe_RejectedRequestFailsAtOnceAndIsSentAgain(t *testing.T) {
 	f := newConnFixture(t).connected()
 	requests := 0
-	f.answer(func(GeneralWsReq) *GeneralWsResp {
+	f.answer(func(req GeneralWsReq) *GeneralWsResp {
 		requests++
-		return &GeneralWsResp{ErrCode: 500, ErrMsg: "redis is down"}
-	})
-	for i := 0; i < 2; i++ {
-		ctx, cancel := context.WithTimeout(f.ctx, 30*time.Millisecond)
-		_, err := f.c.GetUserOnlinePlatformIDs(ctx, []string{"bob"})
-		cancel()
-		if !errors.Is(err, context.DeadlineExceeded) {
-			t.Fatalf("query %d: error = %v", i, err)
+		var in sdkws.SubUserOnlineStatus
+		if err := proto.Unmarshal(req.Data, &in); err != nil {
+			t.Error(err)
 		}
+		if requests == 2 || requests == 3 {
+			return &GeneralWsResp{ErrCode: 500, ErrMsg: "redis is down"}
+		}
+		return &GeneralWsResp{Data: onlineTips(t, &sdkws.SubUserOnlineStatusElem{UserID: in.SubscribeUserID[0], OnlinePlatformIDs: []int32{1}})}
+	})
+	if _, err := f.c.GetUserOnlinePlatformIDs(f.ctx, []string{"known"}); err != nil {
+		t.Fatal(err)
 	}
-	assertEqual(t, "requests", requests, 1)
+	for i := 0; i < 2; i++ {
+		_, err := f.c.GetUserOnlinePlatformIDs(f.ctx, []string{"bob"})
+		wantCode(t, err, 500)
+	}
+	got, err := f.c.GetUserOnlinePlatformIDs(f.ctx, []string{"bob", "known"}) // the known status survives the errors
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertEqual(t, "statuses", got, map[string][]int32{"bob": {1}, "known": {1}})
+	assertEqual(t, "requests", requests, 4)
 }
 
 func TestOnlinePush_OnlyChangesAreReported(t *testing.T) {

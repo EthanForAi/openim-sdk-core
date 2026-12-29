@@ -78,6 +78,21 @@ func (s *subscription) onConnClosed(err error) {
 	//s.done = make(chan struct{})
 }
 
+// requestFailed ends the wait for all pending users, because an error answer does not say which request it is for.
+// The next query for them sends a new request.
+func (s *subscription) requestFailed(err error) {
+	s.lock.Lock()
+	defer s.lock.Unlock()
+	for userID, statues := range s.load {
+		select {
+		case <-statues.Done():
+		default:
+			statues.finish(nil, err)
+			delete(s.load, userID)
+		}
+	}
+}
+
 func (s *subscription) onConnSuccess() {
 	s.lock.Lock()
 	defer s.lock.Unlock()

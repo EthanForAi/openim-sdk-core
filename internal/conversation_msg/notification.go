@@ -71,6 +71,7 @@ func (c *Conversation) syncFlag(c2v common.Cmd2Value) {
 	case constant.AppDataSyncStart:
 		log.ZDebug(ctx, "AppDataSyncStart")
 		c.startTime = time.Now()
+		c.progress, c.msgOffset = 0, 0 // may be a repetition after a failure
 		c.ConversationListener().OnSyncServerStart(true)
 		c.ConversationListener().OnSyncServerProgress(1)
 		asyncWaitFunctions := []func(c context.Context) error{

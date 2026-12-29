@@ -254,13 +254,11 @@ func TestReconnect_ReportsFailureAfterThreeAttempts(t *testing.T) {
 	assertEqual(t, "synced seq", m.syncedMaxSeqs[testConv], int64(10))
 }
 
-// KNOWN ISSUE, current behavior. When the max seqs arrive but pulling the messages fails, the app is told that the
-// synchronization has finished. Right behavior: report MsgSyncFailed.
-func TestKnownIssue_FailedPullIsReportedAsFinishedSync(t *testing.T) {
+func TestReconnect_FailedPullIsReportedAsFailedSync(t *testing.T) {
 	f := newSyncFixture(t, map[string]int64{testConv: 10})
 	f.maxSeqs[testConv], f.pullErr = 12, true
 	f.m.doConnected(f.ctx)
-	assertEqual(t, "events", drainEvents(f.queue), []string{"begin", "end"})
+	assertEqual(t, "events", drainEvents(f.queue), []string{"begin", "failed"})
 	assertEqual(t, "synced seq", f.m.syncedMaxSeqs[testConv], int64(10))
 }
 
@@ -346,18 +344,25 @@ func TestReinstall_FailureToSaveNotificationSeqsDoesNotStopTheSync(t *testing.T)
 	assertEqual(t, "delivered", f.delivered(constant.CmdMsgSyncInReinstall), map[string][]int64{testConv: {2}})
 }
 
-// KNOWN ISSUE, current behavior. The first synchronization after an installation is marked as done and reported as
-// finished even when pulling failed. A restart then no longer counts as a reinstallation, so the app shows no
-// progress for the data that is still missing. Right behavior: report a failure and stay in the reinstall state.
-func TestKnownIssue_FailedReinstallSyncIsRecordedAsDone(t *testing.T) {
+func TestReinstall_FailedSyncIsRepeatedByTheNextConnection(t *testing.T) {
 	f := newSyncFixture(t, nil)
 	f.m.reinstalled, f.pullErr = true, true
-	f.maxSeqs[testConv] = 5
+	f.maxSeqs[testConv], f.maxSeqs[testNotif] = 5, 3
 	f.m.doConnected(f.ctx)
-	assertEqual(t, "events", drainEvents(f.queue), []string{"reinstall begin", "reinstall end"})
+	assertEqual(t, "events", drainEvents(f.queue), []string{"reinstall begin", "failed"})
+	assertEqual(t, "reinstalled", f.m.reinstalled, true)
+	if f.db.version != nil && f.db.version.Installed {
+		t.Fatal("the installation is recorded as complete")
+	}
+	assertEqual(t, "synced seqs", f.m.syncedMaxSeqs, map[string]int64{testNotif: 3})
+
+	// Old notifications are skipped after an installation, but not the ones that arrived since the first attempt.
+	f.pullErr, f.maxSeqs[testNotif] = false, 4
+	f.m.compareSeqsAndBatchSync(f.ctx, f.maxSeqs, connectPullNums)
+	assertEqual(t, "delivered", f.delivered(constant.CmdMsgSyncInReinstall, constant.CmdNotification), map[string][]int64{testConv: {5}, testNotif: {4}})
 	assertEqual(t, "reinstalled", f.m.reinstalled, false)
 	assertEqual(t, "installation recorded", f.db.version.Installed, true)
-	assertEqual(t, "synced seqs", f.m.syncedMaxSeqs, map[string]int64{})
+	assertEqual(t, "synced seqs", f.m.syncedMaxSeqs, map[string]int64{testConv: 5, testNotif: 4})
 }
 
 // The newest message of a conversation may be deleted. The session list then needs the last visible one.
