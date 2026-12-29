@@ -16,6 +16,9 @@ func (c *Conversation) markMsgAsRead2Server(ctx context.Context, conversationID 
 }
 
 func (c *Conversation) markConversationAsReadServer(ctx context.Context, conversationID string, hasReadSeq int64, seqs []int64) error {
+	if hasReadSeq == 0 {
+		return nil // nothing was sent in the conversation, the server refuses the request
+	}
 	req := &pbMsg.MarkConversationAsReadReq{UserID: c.loginUserID, ConversationID: conversationID, HasReadSeq: hasReadSeq, Seqs: seqs}
 	return api.MarkConversationAsRead.Execute(ctx, req)
 }

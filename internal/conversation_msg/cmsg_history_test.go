@@ -463,45 +463,75 @@ func TestKnownIssue_BurnedMessagesStayInHistory(t *testing.T) {
 	cmsgEq(t, "messages", len(e.history(false, "", 5).MessageList), 1)
 }
 
-// KNOWN ISSUE, current behavior. After a failed pull the page is incomplete, so there may be older
-// messages and the caller must be able to load more. IsEnd is true, so a client stops paging.
-func TestKnownIssue_FailedPullReportsTheEnd(t *testing.T) {
+func TestHistory_FailedPullIsNotTheEnd(t *testing.T) {
 	t.Parallel()
-	e := cmsgHistoryEnv(t, 1, 60, [2]int64{50, 60})
-	e.ws.fail(constant.PullMsgBySeqList, 500, "server down")
-	got := e.history(false, "", 20)
-	cmsgEq(t, "page", cmsgSpan(got.MessageList), "50-60")
-	cmsgEq(t, "error code", got.ErrCode, int32(100))
-	cmsgEq(t, "end", got.IsEnd, true)
+	for name, stored := range map[string][][2]int64{"at the end of the page": {{50, 60}}, "within the page": {{40, 45}, {50, 60}}} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			e := cmsgHistoryEnv(t, 1, 60, stored...)
+			e.ws.fail(constant.PullMsgBySeqList, 500, "server down")
+			got := e.history(false, "", 20)
+			cmsgEq(t, "page", cmsgSpan(got.MessageList), "50-60")
+			cmsgEq(t, "error code", got.ErrCode, int32(100))
+			cmsgEq(t, "end", got.IsEnd, false)
+			cmsgEq(t, "requests", len(e.pulledSeqs()), 1)
+		})
+	}
 }
 
-// KNOWN ISSUE, current behavior. A failed pull of newer messages must return what is known after the
-// start message and the error. The search starts again at the oldest stored message, so messages that
-// are older than the start message come back as newer ones.
-func TestKnownIssue_FailedPullOfNewerMessagesReturnsOldOnes(t *testing.T) {
+func TestHistory_FailedPullOfNewerMessages(t *testing.T) {
 	t.Parallel()
-	e := cmsgHistoryEnv(t, 1, 40, [2]int64{1, 12}, [2]int64{17, 20})
-	e.ws.fail(constant.PullMsgBySeqList, 500, "server down")
-	got := e.history(true, "m10", 10)
-	cmsgEq(t, "page", cmsgSpan(got.MessageList), "1-10")
-	cmsgEq(t, "error code", got.ErrCode, int32(100))
+	for _, tt := range []struct {
+		name   string
+		stored [][2]int64
+		start  string
+		page   string
+	}{
+		{"gap within the page", [][2]int64{{1, 12}, {17, 20}}, "m10", "11-12"},
+		{"gap before the page", [][2]int64{{1, 2}, {17, 20}}, "m2", ""},
+		{"gap after the page", [][2]int64{{1, 20}}, "m15", "16-20"},
+		{"nothing newer is stored", [][2]int64{{1, 20}}, "m20", ""},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			e := cmsgHistoryEnv(t, 1, 40, tt.stored...)
+			calls := 0
+			e.ws.on(constant.PullMsgBySeqList, func([]byte) (proto.Message, error) {
+				if calls++; calls > 5 {
+					t.Fatal("the failed request is repeated")
+				}
+				return nil, errs.NewCodeError(500, "server down")
+			})
+			got := e.history(true, tt.start, 10)
+			cmsgEq(t, "page", cmsgSpan(got.MessageList), tt.page)
+			cmsgEq(t, "error code", got.ErrCode, int32(100))
+			cmsgEq(t, "end", got.IsEnd, false)
+			cmsgEq(t, "requests", len(e.pulledSeqs()), 1)
+		})
+	}
 }
 
-// KNOWN ISSUE, current behavior. When loading newer messages fails, one request must be made and the
-// error returned. The page is emptied and requested again from the start without a limit, so the
-// client keeps sending requests until the server recovers.
-func TestKnownIssue_NewerMessagesRetryWithoutLimit(t *testing.T) {
+func TestHistory_EmptyAnswerDoesNotRestartThePage(t *testing.T) {
 	t.Parallel()
-	e := cmsgHistoryEnv(t, 1, 40, [2]int64{1, 2}, [2]int64{17, 20})
+	e := cmsgHistoryEnv(t, 1, 40, [2]int64{1, 20})
 	calls := 0
 	e.ws.on(constant.PullMsgBySeqList, func([]byte) (proto.Message, error) {
-		if calls++; calls <= 25 {
-			return nil, errs.NewCodeError(500, "server down")
+		if calls++; calls > 5 {
+			t.Fatal("the request is repeated")
 		}
-		return &msg.GetSeqMessageResp{Msgs: map[string]*sdkws.PullMsgs{cmsgSingle: {IsEnd: true, EndSeq: 1}}}, nil
+		return &msg.GetSeqMessageResp{}, nil
 	})
-	e.history(true, "m2", 10)
-	if n := len(e.pulledSeqs()); n < 25 {
-		t.Errorf("%d requests, the issue looks fixed", n)
-	}
+	got := e.history(true, "m20", 10)
+	cmsgEq(t, "page", cmsgSpan(got.MessageList), "")
+	cmsgEq(t, "end", got.IsEnd, false)
+}
+
+func TestHistory_NewerMessagesWithoutAConnection(t *testing.T) {
+	t.Parallel()
+	e := newCmsgEnv(t)
+	e.seedConv(cmsgSingle, nil)
+	e.messages(cmsgSingle)
+	e.c.maxSeqRecorder.Set(cmsgSingle, 5)
+	got := e.history(true, "", 10)
+	cmsgEq(t, "messages", len(got.MessageList), 0)
 }

@@ -93,14 +93,10 @@ func TestHideConversation(t *testing.T) {
 	cmsgEq(t, "rows", e.hasConv("a"), true)
 }
 
-// KNOWN ISSUE, current behavior. Hiding all conversations when there is none must succeed, there is
-// nothing left to do. The call reports an error.
-func TestKnownIssue_HidingNothingIsAnError(t *testing.T) {
+func TestHideAllConversationsWhenThereIsNone(t *testing.T) {
 	t.Parallel()
 	e := newCmsgEnv(t)
-	if e.c.HideAllConversations(e.ctx) == nil {
-		t.Error("no error, the issue looks fixed")
-	}
+	e.must(e.c.HideAllConversations(e.ctx))
 }
 
 func TestSetConversationDraft(t *testing.T) {
@@ -173,27 +169,29 @@ func TestGetOneConversation(t *testing.T) {
 	})
 }
 
-// KNOWN ISSUE, current behavior. An unknown session type must be an error. A conversation without an
-// ID is stored and returned.
-func TestKnownIssue_UnknownSessionTypeCreatesAConversation(t *testing.T) {
+func TestGetOneConversationWithAnUnknownSessionType(t *testing.T) {
 	t.Parallel()
 	e := newCmsgEnv(t)
-	got, err := e.c.GetOneConversation(e.ctx, 99, cmsgPeer)
-	e.must(err)
-	cmsgEq(t, "ID", got.ConversationID, "")
-	cmsgEq(t, "stored", e.hasConv(""), true)
+	_, err := e.c.GetOneConversation(e.ctx, 99, cmsgPeer)
+	cmsgEq(t, "code", cmsgErrCode(err), sdkerrs.ArgsError)
+	cmsgEq(t, "stored", e.hasConv(""), false)
 }
 
-// KNOWN ISSUE, current behavior. When the user cannot be looked up the call must fail, so that it can
-// be repeated. The error is dropped and a conversation without a name is stored for good.
-func TestKnownIssue_FailedUserLookupCreatesANamelessConversation(t *testing.T) {
+func TestGetOneConversationWhenTheUserLookupFails(t *testing.T) {
 	t.Parallel()
-	e := newCmsgEnv(t)
+	e := newCmsgEnv(t).connect().acceptSends()
 	e.api.fail("/user/get_users_info", 500, "down")
-	got, err := e.c.GetOneConversation(e.ctx, constant.SingleChatType, cmsgPeer)
+	_, err := e.c.GetOneConversation(e.ctx, constant.SingleChatType, cmsgPeer)
+	cmsgEq(t, "code", cmsgErrCode(err), 500)
+	cmsgEq(t, "stored", e.hasConv(cmsgSingle), false)
+	// Only the name is missing, so sending and local messages still work.
+	m := e.text("x")
+	_, err = e.c.sendMessage(e.sendCtx(cmsgNewCallback()), m, cmsgPeer, "", nil, false)
 	e.must(err)
-	cmsgEq(t, "name", got.ShowName, "")
-	cmsgEq(t, "stored", e.hasConv(cmsgSingle), true)
+	e.settle(cmsgSingle, m.ClientMsgID, constant.MsgStatusSendSuccess)
+	e.messages("si_u_other_u_self")
+	_, err = e.c.InsertSingleMessageToLocalStorage(e.ctx, e.text("x"), cmsgOther, cmsgSelf)
+	e.must(err)
 }
 
 func TestConversationID(t *testing.T) {
@@ -344,19 +342,18 @@ func TestKnownIssue_InsertIntoANewConversationFails(t *testing.T) {
 	cmsgEq(t, "queued changes", len(e.queue), 0)
 }
 
-// KNOWN ISSUE, current behavior. A new group conversation must show the group. It has no group ID and
-// shows the name and avatar of the sender.
-func TestKnownIssue_InsertedGroupMessageCreatesAWrongConversation(t *testing.T) {
+func TestInsertedGroupMessageCreatesTheConversationOfTheGroup(t *testing.T) {
 	t.Parallel()
 	e := newCmsgEnv(t)
 	e.seedStdGroup()
 	e.messages(cmsgGroup)
-	_, err := e.c.InsertGroupMessageToLocalStorage(e.ctx, e.text("x"), cmsgGroupID, cmsgPeer)
+	m, err := e.c.InsertGroupMessageToLocalStorage(e.ctx, e.text("x"), cmsgGroupID, cmsgPeer)
 	e.must(err)
+	cmsgEq(t, "sender", m.SenderNickname, "Peer")
 	e.pump()
 	lc := e.conv(cmsgGroup)
-	cmsgEq(t, "group ID", lc.GroupID, "")
-	cmsgEq(t, "name", lc.ShowName, "Peer")
+	cmsgEq(t, "group ID", lc.GroupID, cmsgGroupID)
+	cmsgEq(t, "name", lc.ShowName, "Group")
 }
 
 func TestSetMessageLocalEx(t *testing.T) {
@@ -453,13 +450,15 @@ func TestConversationEvents_NameAndAvatar(t *testing.T) {
 	cmsgEq(t, "changed by others", len(e.rec.of("ConversationChanged")), 1)
 }
 
-// KNOWN ISSUE, current behavior. When a user or group removes the avatar, the conversation must lose
-// it too. Empty values are skipped by the update, so the old avatar stays.
-func TestKnownIssue_RemovedAvatarStaysInTheConversation(t *testing.T) {
+func TestRemovedAvatarDisappearsFromTheConversation(t *testing.T) {
 	t.Parallel()
 	e := cmsgRevokeEnv(t)
 	e.update(constant.UpdateConFaceUrlAndNickName, "", common.SourceIDAndSessionType{SourceID: cmsgPeer, SessionType: constant.SingleChatType, Nickname: "Peer", FaceURL: ""})
-	cmsgEq(t, "avatar", e.conv(cmsgSingle).FaceURL, "peer.png")
+	cmsgEq(t, "avatar", e.conv(cmsgSingle).FaceURL, "")
+	cmsgEq(t, "name", e.conv(cmsgSingle).ShowName, "Peer")
+	e.update(constant.UpdateConFaceUrlAndNickName, "", common.SourceIDAndSessionType{SourceID: cmsgPeer, SessionType: constant.SingleChatType, FaceURL: "new.png"})
+	cmsgEq(t, "avatar", e.conv(cmsgSingle).FaceURL, "new.png")
+	cmsgEq(t, "a missing name changes nothing", e.conv(cmsgSingle).ShowName, "Peer")
 }
 
 func TestMessageEvents_SenderNameAndAvatar(t *testing.T) {

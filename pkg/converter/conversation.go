@@ -115,6 +115,7 @@ func LocalChatLogToMsgStruct(local *model_struct.LocalChatLog) *sdk_struct.MsgSt
 		Status:           local.Status,
 		Ex:               local.Ex,
 		LocalEx:          local.LocalEx,
+		AttachedInfo:     local.AttachedInfo,
 	}
 
 	if err := PopulateMsgStructByContentType(msg); err != nil {
@@ -264,6 +265,10 @@ func MsgStructToLocalChatLog(message *sdk_struct.MsgStruct) *model_struct.LocalC
 		local.Content = utils.StructToJsonString(message.AdvancedTextElem)
 	case constant.MarkdownText:
 		local.Content = utils.StructToJsonString(message.MarkdownTextElem)
+	case constant.Stream:
+		local.Content = utils.StructToJsonString(message.StreamElem)
+	case constant.Typing:
+		local.Content = utils.StructToJsonString(message.TypingElem)
 	default:
 		local.Content = utils.StructToJsonString(message.NotificationElem)
 	}

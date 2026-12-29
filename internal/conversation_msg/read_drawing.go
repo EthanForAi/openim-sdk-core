@@ -18,6 +18,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
 
 	"github.com/openimsdk/openim-sdk-core/v3/pkg/common"
 	"github.com/openimsdk/openim-sdk-core/v3/pkg/constant"
@@ -63,6 +64,10 @@ func (c *Conversation) markConversationMessageAsRead(ctx context.Context, conver
 	maxSeq, err := c.db.GetConversationNormalMsgSeq(ctx, conversationID)
 	if err != nil {
 		return err
+	}
+	if maxSeq == 0 {
+		// No message is stored yet, the unread count was computed from the newest seq on the server.
+		maxSeq = c.maxSeqRecorder.Get(conversationID)
 	}
 	switch conversation.ConversationType {
 	case constant.SingleChatType:
@@ -172,23 +177,18 @@ func (c *Conversation) unreadChangeTrigger(ctx context.Context, conversationID s
 
 func (c *Conversation) doUnreadCount(ctx context.Context, conversation *model_struct.LocalConversation, hasReadSeq int64, seqs []int64) error {
 	if conversation.ConversationType == constant.SingleChatType {
-		if len(seqs) != 0 {
-			hasReadMessage, err := c.db.GetMessageBySeq(ctx, conversation.ConversationID, hasReadSeq)
-			if err != nil {
-				return err
-			}
-			if hasReadMessage.IsRead {
-				return errs.New("read info from self can be ignored").Wrap()
-
-			} else {
-				_, err := c.db.MarkConversationMessageAsReadBySeqs(ctx, conversation.ConversationID, seqs)
-				if err != nil {
-					return err
-				}
-			}
-
-		} else {
-			return errs.New("seqList is empty", "conversationID", conversation.ConversationID, "hasReadSeq", hasReadSeq).Wrap()
+		if len(seqs) == 0 {
+			return c.lowerUnreadCount(ctx, conversation, hasReadSeq)
+		}
+		messages, err := c.db.GetMessagesBySeqs(ctx, conversation.ConversationID, seqs)
+		if err != nil {
+			return err
+		}
+		if !slices.ContainsFunc(messages, func(m *model_struct.LocalChatLog) bool { return !m.IsRead && m.SendID != c.loginUserID }) {
+			return errs.New("read info from self can be ignored").Wrap()
+		}
+		if _, err := c.db.MarkConversationMessageAsReadBySeqs(ctx, conversation.ConversationID, seqs); err != nil {
+			return err
 		}
 		currentMaxSeq := c.maxSeqRecorder.Get(conversation.ConversationID)
 		if currentMaxSeq == 0 {
@@ -221,6 +221,22 @@ func (c *Conversation) doUnreadCount(ctx context.Context, conversation *model_st
 	c.doUpdateConversation(common.Cmd2Value{Value: common.UpdateConNode{ConID: conversation.ConversationID, Action: constant.ConChange, Args: []string{conversation.ConversationID}}})
 	c.doUpdateConversation(common.Cmd2Value{Value: common.UpdateConNode{Action: constant.TotalUnreadMessageChanged}})
 
+	return nil
+}
+
+// lowerUnreadCount applies a read position that comes without messages to mark, for example after a conversation was
+// cleared on another device. A late notice must not raise the number again.
+func (c *Conversation) lowerUnreadCount(ctx context.Context, conversation *model_struct.LocalConversation, hasReadSeq int64) error {
+	maxSeq := c.maxSeqRecorder.Get(conversation.ConversationID)
+	unreadCount := max(maxSeq-hasReadSeq, 0)
+	if maxSeq == 0 || unreadCount >= int64(conversation.UnreadCount) {
+		return nil
+	}
+	if err := c.db.UpdateColumnsConversation(ctx, conversation.ConversationID, map[string]interface{}{"unread_count": unreadCount}); err != nil {
+		return err
+	}
+	c.doUpdateConversation(common.Cmd2Value{Value: common.UpdateConNode{ConID: conversation.ConversationID, Action: constant.ConChange, Args: []string{conversation.ConversationID}}})
+	c.doUpdateConversation(common.Cmd2Value{Value: common.UpdateConNode{Action: constant.TotalUnreadMessageChanged}})
 	return nil
 }
 

@@ -22,6 +22,7 @@ import (
 	"github.com/openimsdk/openim-sdk-core/v3/pkg/db/db_interface"
 	"github.com/openimsdk/openim-sdk-core/v3/pkg/db/model_struct"
 	"github.com/openimsdk/openim-sdk-core/v3/pkg/page"
+	"github.com/openimsdk/openim-sdk-core/v3/pkg/sdkerrs"
 	"github.com/openimsdk/openim-sdk-core/v3/pkg/syncer"
 	pbConversation "github.com/openimsdk/protocol/conversation"
 	"github.com/openimsdk/protocol/msg"
@@ -269,8 +270,10 @@ func (c *Conversation) doMsgNew(c2v common.Cmd2Value) {
 
 		var insertMessage, selfInsertMessage, othersInsertMessage []*model_struct.LocalChatLog
 		var updateMessage []*model_struct.LocalChatLog
+		knownMaxSeq := c.maxSeqRecorder.Get(conversationID)
 
 		for _, v := range msgs.Msgs {
+			c.maxSeqRecorder.Raise(conversationID, v.Seq)
 			log.ZDebug(ctx, "parse message ", "conversationID", conversationID, "msg", v)
 			isHistory = utils.GetSwitchFromOptions(v.Options, constant.IsHistory)
 
@@ -324,7 +327,9 @@ func (c *Conversation) doMsgNew(c2v common.Cmd2Value) {
 						if !isConversationUpdate {
 							msg.Status = constant.MsgStatusFiltered
 						}
-						updateMessage = append(updateMessage, converter.MsgStructToLocalChatLog(msg))
+						dbMessage := converter.MsgStructToLocalChatLog(msg)
+						updateMessage = append(updateMessage, dbMessage)
+						clientMsgMap[msg.ClientMsgID] = dbMessage // the same message can come again in this batch
 					} else {
 						dbMessage := converter.MsgStructToLocalChatLog(msg)
 						c.handleExceptionMessages(ctx, existingMsg, dbMessage)
@@ -353,7 +358,9 @@ func (c *Conversation) doMsgNew(c2v common.Cmd2Value) {
 						newMessages = append(newMessages, msg)
 					}
 					if isHistory {
-						selfInsertMessage = append(selfInsertMessage, converter.MsgStructToLocalChatLog(msg))
+						dbMessage := converter.MsgStructToLocalChatLog(msg)
+						selfInsertMessage = append(selfInsertMessage, dbMessage)
+						clientMsgMap[msg.ClientMsgID] = dbMessage
 					}
 				}
 			} else { //Sent by others
@@ -377,10 +384,9 @@ func (c *Conversation) doMsgNew(c2v common.Cmd2Value) {
 					}
 					if isUnreadCount {
 						//cacheConversation := c.cache.GetConversation(lc.ConversationID)
-						if c.maxSeqRecorder.IsNewMsg(conversationID, msg.Seq) {
+						if msg.Seq > knownMaxSeq {
 							isTriggerUnReadCount = true
 							lc.UnreadCount = 1
-							c.maxSeqRecorder.Incr(conversationID, 1)
 						}
 					}
 					if isConversationUpdate {
@@ -388,7 +394,9 @@ func (c *Conversation) doMsgNew(c2v common.Cmd2Value) {
 						newMessages = append(newMessages, msg)
 					}
 					if isHistory {
-						othersInsertMessage = append(othersInsertMessage, converter.MsgStructToLocalChatLog(msg))
+						dbMessage := converter.MsgStructToLocalChatLog(msg)
+						othersInsertMessage = append(othersInsertMessage, dbMessage)
+						clientMsgMap[msg.ClientMsgID] = dbMessage
 					}
 
 				} else {
@@ -551,7 +559,7 @@ func (c *Conversation) doMsgSyncByReinstalled(c2v common.Cmd2Value) {
 			}
 			msg.Status = constant.MsgStatusSendSuccess
 
-			err := msgHandleByContentType(msg)
+			err := converter.PopulateMsgStructByContentType(msg)
 			if err != nil {
 				log.ZError(ctx, "Parsing data error:", err, "type: ", msg.ContentType, "msg", msg)
 				continue
@@ -950,8 +958,11 @@ func (c *Conversation) getUserNameAndFaceURL(ctx context.Context, userID string)
 		return faceURL, name, nil
 	}
 	userInfo, err := c.user.GetUserInfoWithCache(ctx, userID)
-	if err != nil {
+	if sdkerrs.ErrUserIDNotFound.Is(err) {
 		return "", "", nil
+	}
+	if err != nil {
+		return "", "", err
 	}
 	return userInfo.FaceURL, userInfo.Nickname, nil
 }

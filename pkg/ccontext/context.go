@@ -149,6 +149,8 @@ type SendOrderInfo struct {
 	Ordered  bool
 	Seq      int64
 	Deadline time.Time
+	// Submitted is set once the message was given to the connection.
+	Submitted bool
 }
 
 func WithSendOrderInfo(ctx context.Context, info *SendOrderInfo) context.Context {

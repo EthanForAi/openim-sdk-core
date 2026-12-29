@@ -212,18 +212,24 @@ func TestLocalDBInit_UsersAreIsolated(t *testing.T) {
 	}
 }
 
-// KNOWN ISSUE, current behavior. The path is used as an SQLite DSN, which cuts everything after "?".
-// Right behavior: user IDs that contain "?" get their own file, so one account cannot read another's data.
-func TestKnownIssue_LocalDBUserIDsWithQuestionMarkShareOneFile(t *testing.T) {
+func TestLocalDBUserIDsWithQuestionMarkHaveTheirOwnFile(t *testing.T) {
 	ctx := context.Background()
-	dir := t.TempDir()
-	first := ldbOpen(t, dir, "alice?1")
-	ldbNoErr(t, first.InsertFriend(ctx, &model_struct.LocalFriend{OwnerUserID: "alice?1", FriendUserID: "secret"}))
-	ldbNoErr(t, first.Close(ctx))
-	second := ldbOpen(t, dir, "alice?2")
-	n, err := second.GetFriendListCount(ctx)
-	ldbNoErr(t, err)
-	ldbEqual(t, "friends of alice?1 seen by alice?2", n, int64(1))
+	dir := filepath.Join(t.TempDir(), "a b%20#ü")
+	ldbNoErr(t, os.MkdirAll(dir, 0o755))
+	for _, user := range []string{"alice", "alice?1", "alice?2", "a%3Flice?mode=memory", "?"} {
+		d := ldbOpen(t, dir, user)
+		ldbNoErr(t, d.InsertFriend(ctx, &model_struct.LocalFriend{OwnerUserID: user, FriendUserID: "friend of " + user}))
+		ldbNoErr(t, d.Close(ctx))
+	}
+	for _, user := range []string{"alice", "alice?1", "alice?2", "a%3Flice?mode=memory", "?"} {
+		d := ldbOpen(t, dir, user)
+		friends, err := d.GetAllFriendList(ctx)
+		ldbNoErr(t, err)
+		ldbIDs(t, "friends of "+user, friends, func(f *model_struct.LocalFriend) string { return f.FriendUserID }, "friend of "+user)
+		if _, err := os.Stat(filepath.Join(dir, "OpenIM_"+constant.BigVersion+"_"+user+".db")); err != nil {
+			t.Error(err)
+		}
+	}
 }
 
 func TestLocalDBInit_UpgradeFromOlderVersion(t *testing.T) {
@@ -275,16 +281,14 @@ func TestLocalDBInit_LegacyDatabaseWithoutVersionGetsNewColumns(t *testing.T) {
 	ldbEqual(t, "version", v.Version, version.Version)
 }
 
-// KNOWN ISSUE, current behavior. The index is only ensured when the recorded version differs, and the version
-// string did not change in the release that added it. Right behavior: a database without the index gets it on open.
-func TestKnownIssue_LocalDBSameVersionDatabaseNeverGetsOrderIndex(t *testing.T) {
+func TestLocalDBSameVersionDatabaseGetsOrderIndexOnOpen(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()
 	d := ldbOpen(t, dir, ldbUser)
 	ldbNoErr(t, d.conn.Exec("DROP INDEX idx_local_conversations_visible_order").Error)
 	ldbNoErr(t, d.Close(ctx))
 	d = ldbOpen(t, dir, ldbUser)
-	ldbEqual(t, "index present after reopening", ldbHasIndex(t, d, "idx_local_conversations_visible_order"), false)
+	ldbEqual(t, "index present after reopening", ldbHasIndex(t, d, "idx_local_conversations_visible_order"), true)
 }
 
 func TestLocalDBClose_LaterCallsFailInsteadOfHanging(t *testing.T) {

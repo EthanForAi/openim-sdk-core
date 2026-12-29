@@ -217,20 +217,38 @@ func TestRevokeMessage_WaitsForTheSeqOfAJustSentMessage(t *testing.T) {
 	cmsgEq(t, "seq", cmsgDecode[msg.RevokeMsgReq](t, e.api.bodies("/msg/revoke_msg")[0]).Seq, int64(5))
 }
 
-// KNOWN ISSUE, current behavior. A mention that quotes a revoked message must lose the quoted text,
-// like a quote does. Only quotes are searched, so the revoked text stays readable.
-func TestKnownIssue_RevokedTextStaysInMentions(t *testing.T) {
+func TestRevokedTextIsRemovedFromMentionsAndQuotes(t *testing.T) {
 	t.Parallel()
 	e := cmsgRevokeEnv(t)
-	e.seedMsgs(cmsgSingle, cmsgContent(cmsgLog(cmsgSingle, cmsgPeer, 4), constant.AtText,
-		`{"text":"re","isAtSelf":false,"quoteMessage":{"clientMsgID":"m2","contentType":101,"textElem":{"content":"text 2"}}}`))
+	quoted := `"quoteMessage":{"clientMsgID":"m2","contentType":101,"textElem":{"content":"text 2"}}`
+	e.seedMsgs(cmsgSingle, cmsgContent(cmsgLog(cmsgSingle, cmsgPeer, 4), constant.AtText, `{"text":"re","isAtSelf":true,`+quoted+`}`),
+		cmsgContent(cmsgLog(cmsgSingle, cmsgPeer, 5), constant.Quote, `{"text":"re",`+quoted+`}`),
+		cmsgContent(cmsgLog(cmsgSingle, cmsgPeer, 6), constant.AtText, `{"text":"without quote","isAtSelf":false}`))
 	e.must(e.c.RevokeMessage(e.ctx, cmsgSingle, "m2"))
-	cmsgEq(t, "quoted text", cmsgDecode[sdk_struct.AtTextElem](t, e.message(cmsgSingle, "m4").Content).QuoteMessage.TextElem.Content, "text 2")
+	mention := cmsgDecode[sdk_struct.AtTextElem](t, e.message(cmsgSingle, "m4").Content)
+	cmsgEq(t, "text of the mention", mention.Text, "re")
+	cmsgEq(t, "mentions me", mention.IsAtSelf, true)
+	quote := cmsgDecode[sdk_struct.QuoteElem](t, e.message(cmsgSingle, "m5").Content)
+	cmsgEq(t, "text of the quote", quote.Text, "re")
+	for _, m := range []*sdk_struct.MsgStruct{mention.QuoteMessage, quote.QuoteMessage} {
+		cmsgEq(t, "type", m.ContentType, int32(constant.RevokeNotification))
+		if m.TextElem != nil || strings.Contains(m.Content, "text 2") {
+			t.Errorf("quoted message = %+v", m)
+		}
+	}
+	cmsgEq(t, "mention without quote", e.message(cmsgSingle, "m6").Content, `{"text":"without quote","isAtSelf":false}`)
 }
 
-// KNOWN ISSUE, current behavior. When the preview is a quote of the revoked message, the preview must
-// change too. Only the stored message is changed.
-func TestKnownIssue_RevokedTextStaysInThePreviewOfAQuote(t *testing.T) {
+func TestRevokeWhenTheUserLookupFails(t *testing.T) {
+	t.Parallel()
+	e := cmsgRevokeEnv(t)
+	e.api.fail("/user/get_users_info", 500, "down")
+	e.notify(cmsgNotice(constant.RevokeNotification, &sdkws.RevokeMsgTips{RevokerUserID: "stranger", ConversationID: cmsgSingle, Seq: 1,
+		SesstionType: constant.SingleChatType, ClientMsgID: "m1"}))
+	cmsgEq(t, "type", e.message(cmsgSingle, "m1").ContentType, int32(constant.RevokeNotification))
+}
+
+func TestRevokedTextIsRemovedFromThePreviewOfAQuote(t *testing.T) {
 	t.Parallel()
 	e := cmsgRevokeEnv(t)
 	quote := cmsgContent(cmsgLog(cmsgSingle, cmsgPeer, 4), constant.Quote,
@@ -239,7 +257,8 @@ func TestKnownIssue_RevokedTextStaysInThePreviewOfAQuote(t *testing.T) {
 	e.setLatest(cmsgSingle, quote)
 	e.must(e.c.RevokeMessage(e.ctx, cmsgSingle, "m2"))
 	cmsgEq(t, "stored quote", cmsgDecode[sdk_struct.QuoteElem](t, e.message(cmsgSingle, "m4").Content).QuoteMessage.ContentType, int32(constant.RevokeNotification))
-	cmsgEq(t, "preview", e.latest(cmsgSingle).QuoteElem.QuoteMessage.ContentType, int32(constant.Text))
+	cmsgEq(t, "preview", e.latest(cmsgSingle).QuoteElem.QuoteMessage.ContentType, int32(constant.RevokeNotification))
+	cmsgEq(t, "text in the preview", strings.Contains(e.conv(cmsgSingle).LatestMsg, "text 2"), false)
 }
 
 // KNOWN ISSUE, current behavior. A message the user deleted must not come back as the preview. The
@@ -348,14 +367,14 @@ func TestDeleteNotification(t *testing.T) {
 	cmsgEq(t, "requests", len(e.api.bodies("/msg/delete_msgs")), 0)
 }
 
-// KNOWN ISSUE, current behavior. Deleting a deleted message must change nothing. The unread number
-// goes down again, for example when the notice of another device arrives after a local deletion.
-func TestKnownIssue_DeletingTwiceLowersUnreadTwice(t *testing.T) {
+// The notice of another device can arrive after a local deletion.
+func TestDeletingTwiceChangesNothing(t *testing.T) {
 	t.Parallel()
 	e := cmsgRevokeEnv(t)
 	e.must(e.c.DeleteMessageFromLocalStorage(e.ctx, cmsgSingle, "m1"))
-	e.must(e.c.DeleteMessageFromLocalStorage(e.ctx, cmsgSingle, "m1"))
-	cmsgEq(t, "unread", e.conv(cmsgSingle).UnreadCount, int32(0))
+	e.notify(cmsgNotice(constant.DeleteMsgsNotification, &sdkws.DeleteMsgsTips{UserID: cmsgSelf, ConversationID: cmsgSingle, Seqs: []int64{1}}))
+	cmsgEq(t, "unread", e.conv(cmsgSingle).UnreadCount, int32(1))
+	cmsgEq(t, "callbacks", cmsgIDs(t, e.rec.of("Deleted")), "m1")
 }
 
 func TestClearAndDeleteConversation(t *testing.T) {
@@ -458,22 +477,22 @@ func TestDeleteAllMessages(t *testing.T) {
 	})
 }
 
-// KNOWN ISSUE, current behavior. Deleting local messages must also cover hidden conversations. Only
-// visible ones are cleared, so the old messages are back in the history of a hidden conversation.
-func TestKnownIssue_DeleteAllSkipsHiddenConversations(t *testing.T) {
+func TestDeleteAllCoversHiddenConversations(t *testing.T) {
 	t.Parallel()
 	e := cmsgRevokeEnv(t)
 	e.must(e.c.HideConversation(e.ctx, cmsgSingle))
+	e.rec.reset()
 	e.must(e.c.DeleteAllMessageFromLocalStorage(e.ctx))
-	cmsgEq(t, "messages", len(e.history(false, "", 10).MessageList), 3)
+	cmsgEq(t, "messages", len(e.history(false, "", 10).MessageList), 0)
+	cmsgEq(t, "still hidden", e.conv(cmsgSingle).LatestMsgSendTime, int64(0))
+	cmsgEq(t, "changed", len(e.lastConvs("ConversationChanged")), 1)
 }
 
-// KNOWN ISSUE, current behavior. Deleting local messages needs no server, and a failure must be
-// reported. Without the server nothing is deleted and the call still succeeds.
-func TestKnownIssue_DeleteAllLocalDoesNothingWhenTheServerFails(t *testing.T) {
+func TestDeleteAllLocalNeedsNoServer(t *testing.T) {
 	t.Parallel()
 	e := cmsgRevokeEnv(t)
 	e.api.fail("/msg/set_conversation_has_read_seq", 500, "down")
 	e.must(e.c.DeleteAllMessageFromLocalStorage(e.ctx))
-	cmsgEq(t, "messages", len(e.history(false, "", 10).MessageList), 3)
+	cmsgEq(t, "messages", len(e.history(false, "", 10).MessageList), 0)
+	cmsgEq(t, "unread", e.conv(cmsgSingle).UnreadCount, int32(0))
 }

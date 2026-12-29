@@ -78,6 +78,7 @@ func (i *LocalChatLogs) UpdateMessage(ctx context.Context, conversationID string
 		CreateTime:       c.CreateTime,
 		AttachedInfo:     c.AttachedInfo,
 		Ex:               c.Ex,
+		LocalEx:          c.LocalEx,
 	}
 	_, err := exec.Exec(conversationID, c.ClientMsgID, utils.StructToJsonString(tempLocalChatLog))
 	return err
@@ -528,6 +529,7 @@ func (i *LocalChatLogs) UpdateMessageBySeq(ctx context.Context, conversationID s
 		CreateTime:       c.CreateTime,
 		AttachedInfo:     c.AttachedInfo,
 		Ex:               c.Ex,
+		LocalEx:          c.LocalEx,
 	}
 	_, err := exec.Exec(conversationID, c.Seq, utils.StructToJsonString(tempLocalChatLog))
 	return err

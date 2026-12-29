@@ -59,6 +59,9 @@ func (c *Conversation) GetOneConversation(ctx context.Context, sessionType int32
 	c.conversationSyncMutex.Lock()
 	defer c.conversationSyncMutex.Unlock()
 	conversationID := c.getConversationIDBySessionType(sourceID, int(sessionType))
+	if conversationID == "" {
+		return nil, sdkerrs.ErrArgs.WrapMsg("unknown session type")
+	}
 	lc, err := c.db.GetConversation(ctx, conversationID)
 	if err == nil {
 		return lc, nil
@@ -211,7 +214,7 @@ func (c *Conversation) checkID(ctx context.Context, s *sdk_struct.MsgStruct,
 			}
 		} else { //Maybe the group member information hasn't been pulled locally yet.
 			gm, err := c.group.GetSpecifiedGroupMembersInfo(ctx, groupID, []string{c.loginUserID})
-			if err == nil && gm != nil {
+			if err == nil && len(gm) > 0 {
 				if gm[0].Nickname != "" {
 					s.SenderNickname = gm[0].Nickname
 				}
@@ -238,8 +241,8 @@ func (c *Conversation) checkID(ctx context.Context, s *sdk_struct.MsgStruct,
 			t := time.Now()
 			faceUrl, name, err := c.getUserNameAndFaceURL(ctx, recvID)
 			log.ZDebug(ctx, "GetUserNameAndFaceURL", "cost time", time.Since(t))
-			if err != nil {
-				return nil, err
+			if err != nil { // the message can be sent without the name
+				log.ZWarn(ctx, "GetUserNameAndFaceURL failed", err, "recvID", recvID)
 			}
 			lc.FaceURL = faceUrl
 			lc.ShowName = name
@@ -270,6 +273,18 @@ func (c *Conversation) GetConversationIDBySessionType(_ context.Context, sourceI
 	return c.getConversationIDBySessionType(sourceID, sessionType)
 }
 
+// isSendableContentType tells which messages sendMessage and sendMessageNotOss can send. It is checked before anything
+// is stored.
+func isSendableContentType(contentType int32) bool {
+	switch contentType {
+	case constant.Picture, constant.Sound, constant.Video, constant.File, constant.Text, constant.AtText, constant.Location,
+		constant.Custom, constant.Merger, constant.Quote, constant.Card, constant.Face, constant.AdvancedText:
+		return true
+	default:
+		return false
+	}
+}
+
 func (c *Conversation) sendMessage(ctx context.Context, s *sdk_struct.MsgStruct, recvID, groupID string, p *sdkws.OfflinePushInfo, isOnlineOnly bool) (*sdk_struct.MsgStruct, error) {
 	filepathExt := func(name ...string) string {
 		for _, path := range name {
@@ -289,6 +304,12 @@ func (c *Conversation) sendMessage(ctx context.Context, s *sdk_struct.MsgStruct,
 		return nil, sdkerrs.ErrSdkInternal.WrapMsg("context not found SendMsgCallBack")
 	}
 	log.ZDebug(ctx, "before insert message is", "message", *s)
+	if !isSendableContentType(s.ContentType) {
+		return nil, sdkerrs.ErrMsgContentTypeNotSupport
+	}
+	// The files of a forwarded message are on the server already. The message itself is not sent yet.
+	isUploaded := s.Status == constant.MsgStatusSendSuccess
+	s.Status = constant.MsgStatusSending
 	if !isOnlineOnly {
 		oldMessage, err := c.db.GetMessage(ctx, lc.ConversationID, s.ClientMsgID)
 		if err != nil {
@@ -327,7 +348,7 @@ func (c *Conversation) sendMessage(ctx context.Context, s *sdk_struct.MsgStruct,
 	//media file handle
 	switch s.ContentType {
 	case constant.Picture:
-		if s.Status == constant.MsgStatusSendSuccess {
+		if isUploaded {
 			s.Content = utils.StructToJsonString(s.PictureElem)
 			break
 		}
@@ -372,7 +393,7 @@ func (c *Conversation) sendMessage(ctx context.Context, s *sdk_struct.MsgStruct,
 		}
 		s.Content = utils.StructToJsonString(s.PictureElem)
 	case constant.Sound:
-		if s.Status == constant.MsgStatusSendSuccess {
+		if isUploaded {
 			s.Content = utils.StructToJsonString(s.SoundElem)
 			break
 		}
@@ -400,7 +421,7 @@ func (c *Conversation) sendMessage(ctx context.Context, s *sdk_struct.MsgStruct,
 		s.SoundElem.SourceURL = res.URL
 		s.Content = utils.StructToJsonString(s.SoundElem)
 	case constant.Video:
-		if s.Status == constant.MsgStatusSendSuccess {
+		if isUploaded {
 			s.Content = utils.StructToJsonString(s.VideoElem)
 			break
 		}
@@ -462,7 +483,7 @@ func (c *Conversation) sendMessage(ctx context.Context, s *sdk_struct.MsgStruct,
 		}
 		s.Content = utils.StructToJsonString(s.VideoElem)
 	case constant.File:
-		if s.Status == constant.MsgStatusSendSuccess {
+		if isUploaded {
 			s.Content = utils.StructToJsonString(s.FileElem)
 			break
 		}
@@ -548,6 +569,10 @@ func (c *Conversation) sendMessageNotOss(ctx context.Context, s *sdk_struct.MsgS
 	if !ok {
 		return nil, sdkerrs.ErrSdkInternal.WrapMsg("context not found SendMsgCallBack")
 	}
+	if !isSendableContentType(s.ContentType) {
+		return nil, sdkerrs.ErrMsgContentTypeNotSupport
+	}
+	s.Status = constant.MsgStatusSending
 	if !isOnlineOnly {
 		oldMessage, err := c.db.GetMessage(ctx, lc.ConversationID, s.ClientMsgID)
 		if err != nil {
@@ -702,6 +727,9 @@ func (c *Conversation) sendMessageToServer(ctx context.Context, s *sdk_struct.Ms
 			return s, err
 		}
 	}
+	// The caller reads s as soon as it is returned, so the goroutine works on a copy.
+	s.SendTime, s.ServerMsgID, s.Status = sendMsgResp.SendTime, sendMsgResp.ServerMsgID, constant.MsgStatusSendSuccess
+	sent := *s
 	go func() {
 		//remove media cache file
 		for _, file := range delFiles {
@@ -712,7 +740,7 @@ func (c *Conversation) sendMessageToServer(ctx context.Context, s *sdk_struct.Ms
 			// log.ZDebug(ctx, "remove temp file:", "file", file)
 		}
 
-		c.updateMsgStatusAndTriggerConversation(ctx, sendMsgResp.ClientMsgID, sendMsgResp.ServerMsgID, sendMsgResp.SendTime, constant.MsgStatusSendSuccess, s, lc, isOnlineOnly)
+		c.updateMsgStatusAndTriggerConversation(ctx, sendMsgResp.ClientMsgID, sendMsgResp.ServerMsgID, sendMsgResp.SendTime, constant.MsgStatusSendSuccess, &sent, lc, isOnlineOnly)
 	}()
 	return s, nil
 
@@ -721,6 +749,9 @@ func (c *Conversation) sendMessageToServer(ctx context.Context, s *sdk_struct.Ms
 func (c *Conversation) sendMsg(ctx context.Context, s *sdk_struct.MsgStruct, wsMsgData *sdkws.MsgData, sendMsgResp *msg.SendMsgResp) error {
 	if sendMsgResp == nil {
 		sendMsgResp = &msg.SendMsgResp{}
+	}
+	if order, ok := ccontext.GetSendOrderInfo(ctx); ok {
+		order.Submitted = true
 	}
 	if err := c.LongConnMgr.SendReqWaitResp(ctx, wsMsgData, constant.SendMsg, sendMsgResp); err != nil {
 		return err
@@ -886,8 +917,8 @@ func (c *Conversation) InsertSingleMessageToLocalStorage(ctx context.Context, s 
 		_, err := c.db.GetConversation(ctx, conversation.ConversationID)
 		if err != nil {
 			faceUrl, name, err := c.getUserNameAndFaceURL(ctx, recvID)
-			if err != nil {
-				return nil, err
+			if err != nil { // a local message needs no server
+				log.ZWarn(ctx, "GetUserNameAndFaceURL failed", err, "recvID", recvID)
 			}
 			conversation.FaceURL = faceUrl
 			conversation.ShowName = name
@@ -923,7 +954,14 @@ func (c *Conversation) InsertGroupMessageToLocalStorage(ctx context.Context, s *
 	if err != nil {
 		return nil, err
 	}
+	g, err := c.group.FetchGroupOrError(ctx, groupID)
+	if err != nil {
+		return nil, err
+	}
 
+	conversation.GroupID = groupID
+	conversation.FaceURL = g.FaceURL
+	conversation.ShowName = g.GroupName
 	conversation.ConversationID = c.getConversationIDBySessionType(groupID, int(conversation.ConversationType))
 	if sendID != c.loginUserID {
 		faceUrl, name, err := c.getUserNameAndFaceURL(ctx, sendID)
@@ -942,8 +980,6 @@ func (c *Conversation) InsertGroupMessageToLocalStorage(ctx context.Context, s *
 	localMessage := MsgStructToLocalChatLog(s)
 	conversation.LatestMsg = utils.StructToJsonString(s)
 	conversation.LatestMsgSendTime = s.SendTime
-	conversation.FaceURL = s.SenderFaceURL
-	conversation.ShowName = s.SenderNickname
 	err = c.insertMessageToLocalStorage(ctx, conversation.ConversationID, localMessage)
 	if err != nil {
 		return nil, err

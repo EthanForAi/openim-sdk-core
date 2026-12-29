@@ -225,13 +225,21 @@ func (c *Conversation) fetchMessagesWithGapCheck(ctx context.Context, conversati
 		isReverse, viewType, count, startTime, &list, messageListCallback)
 	log.ZDebug(ctx, "between continuity check over", "cost time", time.Since(t), "thisStartSeq", thisStartSeq)
 	t = time.Now()
-	c.validateAndFillEndBlockContinuity(ctx, conversationID, isReverse, viewType,
-		count, startTime, &list, messageListCallback)
+	if messageListCallback.ErrCode == 0 {
+		c.validateAndFillEndBlockContinuity(ctx, conversationID, isReverse, viewType,
+			count, startTime, &list, messageListCallback)
+	}
 	log.ZDebug(ctx, "end continuity check over", "cost time", time.Since(t))
 	// If the number of valid messages retrieved is less than the count,
 	// continue fetching recursively until the valid messages are sufficient or all messages have been fetched.
 	missingCount := shouldFetchMoreMessagesNum(list)
-	if missingCount > 0 && !messageListCallback.IsEnd {
+	if messageListCallback.ErrCode != 0 {
+		// The page ends before the messages that could not be pulled. The caller can continue from there.
+		messageListCallback.IsEnd = false
+		return validMessages, nil
+	}
+	// With an empty list the next round would start again from the beginning.
+	if missingCount > 0 && !messageListCallback.IsEnd && len(list) > 0 {
 		newStartTime, newStartSeq, newStartClientMsgID := getNewStartMessageInfo(list)
 		log.ZDebug(ctx, "fetch more messages", "missingCount", missingCount, "conversationID",
 			conversationID, "newStartTime", newStartTime, "newStartSeq", newStartSeq, "newStartClientMsgID", newStartClientMsgID)
@@ -378,15 +386,17 @@ func (c *Conversation) searchLocalMessages(ctx context.Context, searchParam *sdk
 		} else {
 			newContentTypeList := func(list []int) (result []int) {
 				for _, v := range list {
-					if utils.IsContainInt(v, SearchContentType) {
+					if utils.IsContainInt(v, keywordContentTypes) {
 						result = append(result, v)
 					}
 				}
 				return result
 			}(searchParam.MessageTypeList)
 
-			if len(newContentTypeList) == 0 {
+			if len(searchParam.MessageTypeList) == 0 {
 				newContentTypeList = SearchContentType
+			} else if len(newContentTypeList) == 0 {
+				return &r, nil // these types have no text
 			}
 
 			list, err = c.db.SearchMessageByKeyword(ctx, newContentTypeList, searchParam.SenderUserIDList, searchParam.KeywordList,
@@ -512,53 +522,63 @@ func (c *Conversation) searchMessageByContentTypeAndKeyword(ctx context.Context,
 	return list, nil
 }
 
+// keywordContentTypes are the message types with a text that filterMsg compares with the keywords.
+var keywordContentTypes = []int{constant.Text, constant.AtText, constant.File, constant.Merger, constant.Card, constant.Location,
+	constant.Custom, constant.Quote}
+
 // true is filter, false is not filter
+// The sender decides what a message contains, so every element can be missing.
 func (c *Conversation) filterMsg(temp *sdk_struct.MsgStruct, searchParam *sdk.SearchLocalMessagesParams) bool {
+	if temp == nil {
+		return true
+	}
+	var text string
+	var nested []*sdk_struct.MsgStruct
 	switch temp.ContentType {
 	case constant.Text:
-		return !c.judgeMultipleSubString(searchParam.KeywordList, temp.TextElem.Content,
-			searchParam.KeywordListMatchType)
+		if temp.TextElem != nil {
+			text = temp.TextElem.Content
+		}
 	case constant.AtText:
-		return !c.judgeMultipleSubString(searchParam.KeywordList, temp.AtTextElem.Text,
-			searchParam.KeywordListMatchType)
+		if temp.AtTextElem != nil {
+			text = temp.AtTextElem.Text
+		}
 	case constant.File:
-		return !c.judgeMultipleSubString(searchParam.KeywordList, temp.FileElem.FileName,
-			searchParam.KeywordListMatchType)
+		if temp.FileElem != nil {
+			text = temp.FileElem.FileName
+		}
 	case constant.Merger:
-		if !c.judgeMultipleSubString(searchParam.KeywordList, temp.MergeElem.Title, searchParam.KeywordListMatchType) {
-			for _, msgStruct := range temp.MergeElem.MultiMessage {
-				if c.filterMsg(msgStruct, searchParam) {
-					continue
-				} else {
-					break
-				}
-			}
+		if temp.MergeElem != nil {
+			text, nested = temp.MergeElem.Title, temp.MergeElem.MultiMessage
 		}
 	case constant.Card:
-		return !c.judgeMultipleSubString(searchParam.KeywordList, temp.CardElem.Nickname,
-			searchParam.KeywordListMatchType)
+		if temp.CardElem != nil {
+			text = temp.CardElem.Nickname
+		}
 	case constant.Location:
-		return !c.judgeMultipleSubString(searchParam.KeywordList, temp.LocationElem.Description,
-			searchParam.KeywordListMatchType)
+		if temp.LocationElem != nil {
+			text = temp.LocationElem.Description
+		}
 	case constant.Custom:
-		return !c.judgeMultipleSubString(searchParam.KeywordList, temp.CustomElem.Description,
-			searchParam.KeywordListMatchType)
+		if temp.CustomElem != nil {
+			text = temp.CustomElem.Description
+		}
 	case constant.Quote:
-		if !c.judgeMultipleSubString(searchParam.KeywordList, temp.QuoteElem.Text, searchParam.KeywordListMatchType) {
-			return c.filterMsg(temp.QuoteElem.QuoteMessage, searchParam)
+		if temp.QuoteElem != nil {
+			text, nested = temp.QuoteElem.Text, []*sdk_struct.MsgStruct{temp.QuoteElem.QuoteMessage}
 		}
-	case constant.Picture:
-		fallthrough
-	case constant.Sound:
-		fallthrough
-	case constant.Video:
-		if len(searchParam.KeywordList) == 0 {
-			return false
-		} else {
-			return true
-		}
+	case constant.Picture, constant.Sound, constant.Video:
+		return len(searchParam.KeywordList) != 0
 	default:
 		return true
 	}
-	return false
+	if c.judgeMultipleSubString(searchParam.KeywordList, text, searchParam.KeywordListMatchType) {
+		return false
+	}
+	for _, m := range nested {
+		if !c.filterMsg(m, searchParam) {
+			return false
+		}
+	}
+	return true
 }

@@ -20,6 +20,7 @@ package db
 import (
 	"context"
 	"errors"
+	"strings"
 
 	"github.com/openimsdk/openim-sdk-core/v3/pkg/constant"
 	"github.com/openimsdk/openim-sdk-core/v3/pkg/db/model_struct"
@@ -113,19 +114,25 @@ func (d *DataBase) BatchInsertConversationList(ctx context.Context, conversation
 	d.mRWMutex.Lock()
 	defer d.mRWMutex.Unlock()
 
-	for i := 0; i < len(conversationList); i += batchSize {
-		end := i + batchSize
-		if end > len(conversationList) {
-			end = len(conversationList)
-		}
+	return errs.WrapMsg(d.conn.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		for i := 0; i < len(conversationList); i += batchSize {
+			end := i + batchSize
+			if end > len(conversationList) {
+				end = len(conversationList)
+			}
 
-		batch := conversationList[i:end]
-		if err := d.conn.WithContext(ctx).Create(batch).Error; err != nil {
-			return errs.WrapMsg(err, "BatchInsertConversationList failed")
+			batch := conversationList[i:end]
+			if err := tx.Create(batch).Error; err != nil {
+				return err
+			}
 		}
-	}
+		return nil
+	}), "BatchInsertConversationList failed")
+}
 
-	return nil
+// likePattern matches text that contains the keyword. Use it with ESCAPE '\', so that % and _ stand for themselves.
+func likePattern(keyword string) string {
+	return "%" + strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(keyword) + "%"
 }
 
 func (d *DataBase) UpdateOrCreateConversations(ctx context.Context, conversationList []*model_struct.LocalConversation) error {
@@ -209,14 +216,14 @@ func (d *DataBase) UpdateConversationForSync(ctx context.Context, c *model_struc
 }
 
 func (d *DataBase) BatchUpdateConversationList(ctx context.Context, conversationList []*model_struct.LocalConversation) error {
+	var failed error
 	for _, v := range conversationList {
-		err := d.UpdateConversation(ctx, v)
-		if err != nil {
-			return errs.WrapMsg(err, "BatchUpdateConversationList failed")
+		// One conversation that does not exist must not keep the others from being updated.
+		if err := d.UpdateConversation(ctx, v); err != nil {
+			failed = errors.Join(failed, err)
 		}
-
 	}
-	return nil
+	return errs.WrapMsg(failed, "BatchUpdateConversationList failed")
 }
 
 func (d *DataBase) ConversationIfExists(ctx context.Context, conversationID string) (bool, error) {
@@ -255,10 +262,7 @@ func (d *DataBase) ResetAllConversation(ctx context.Context) error {
 	defer d.mRWMutex.Unlock()
 	c := model_struct.LocalConversation{UnreadCount: 0, LatestMsg: "", LatestMsgSendTime: 0, DraftText: "", DraftTextTime: 0}
 	t := d.conn.WithContext(ctx).Session(&gorm.Session{AllowGlobalUpdate: true}).Select("unread_count", "latest_msg", "latest_msg_send_time", "draft_text", "draft_text_time").Updates(c)
-	if t.RowsAffected == 0 {
-		return errs.WrapMsg(errors.New("RowsAffected == 0"), "no update")
-	}
-	return errs.WrapMsg(t.Error, "ResetConversation failed")
+	return errs.WrapMsg(t.Error, "ResetAllConversation failed")
 }
 
 // Clear the conversation, which is used to delete the conversation history message and clear the conversation at the same time.
@@ -325,7 +329,7 @@ func (d *DataBase) UpdateAllConversation(ctx context.Context, conversation *mode
 	if conversation.ConversationID != "" {
 		return errs.WrapMsg(errors.New("not update all conversation"), "UpdateAllConversation failed")
 	}
-	t := d.conn.WithContext(ctx).Model(conversation).Updates(conversation)
+	t := d.conn.WithContext(ctx).Session(&gorm.Session{AllowGlobalUpdate: true}).Model(conversation).Updates(conversation)
 	if t.RowsAffected == 0 {
 		return errs.WrapMsg(errors.New("RowsAffected == 0"), "no update")
 	}
@@ -400,7 +404,8 @@ func (d *DataBase) DecrConversationUnreadCount(ctx context.Context, conversation
 	c := model_struct.LocalConversation{ConversationID: conversationID}
 	t := tx.Model(&c).Update("unread_count", gorm.Expr("unread_count-?", count))
 	if t.Error != nil {
-		return errs.WrapMsg(errors.New("RowsAffected == 0"), "no update")
+		tx.Rollback()
+		return errs.WrapMsg(t.Error, "no update")
 	}
 	if err := tx.Where("conversation_id = ?",
 		conversationID).Take(&c).Error; err != nil {
@@ -426,7 +431,7 @@ func (d *DataBase) SearchConversations(ctx context.Context, searchParam string) 
 
 	// Define the search condition based on the searchParam
 	err := d.conn.WithContext(ctx).
-		Where("show_name LIKE ?", "%"+searchParam+"%").
+		Where("show_name LIKE ? ESCAPE '\\'", likePattern(searchParam)).
 		Order("latest_msg_send_time DESC").
 		Find(&conversationList).Error
 

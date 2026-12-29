@@ -1,6 +1,7 @@
 package conversation_msg
 
 import (
+	"encoding/json"
 	"fmt"
 	"sort"
 	"strings"
@@ -110,20 +111,35 @@ func TestMarkAllConversationsAsRead(t *testing.T) {
 	cmsgEq(t, "requests without unread messages", len(e.api.bodies(cmsgReadRoute)), 2)
 }
 
-// KNOWN ISSUE, current behavior. A conversation whose message table does not exist yet, for example
-// one synced from the server with an unread number, must be cleared. The query fails, and marking all
-// conversations stops there, so the ones after it stay unread.
-func TestKnownIssue_ConversationWithoutMessagesCannotBeRead(t *testing.T) {
+// A conversation synced from the server has an unread number before its message table exists.
+func TestMarkConversationWithoutStoredMessagesAsRead(t *testing.T) {
 	t.Parallel()
+	for _, id := range []string{cmsgSingle, cmsgGroup} {
+		for _, serverSeq := range []int64{0, 7} {
+			e := newCmsgEnv(t)
+			e.seedConv(id, func(lc *model_struct.LocalConversation) { lc.UnreadCount = 5 })
+			e.c.maxSeqRecorder.Set(id, serverSeq)
+			e.must(e.c.MarkConversationMessageAsRead(e.ctx, id))
+			cmsgEq(t, "unread", e.conv(id).UnreadCount, int32(0))
+			want := "[]"
+			if serverSeq > 0 {
+				want = fmt.Sprintf("[%d]", serverSeq)
+			}
+			var seqs []any
+			for _, b := range e.api.bodies(cmsgReadRoute) {
+				var req struct{ HasReadSeq int64 }
+				e.must(json.Unmarshal([]byte(b), &req))
+				seqs = append(seqs, req.HasReadSeq)
+			}
+			cmsgEq(t, "seq sent to the server", fmt.Sprint(seqs), want)
+		}
+	}
 	e := newCmsgEnv(t)
-	e.seedConv(cmsgSingle, func(lc *model_struct.LocalConversation) { lc.UnreadCount = 5 })
-	if e.c.MarkConversationMessageAsRead(e.ctx, cmsgSingle) == nil {
-		t.Error("no error, the issue looks fixed")
+	for _, id := range []string{cmsgSingle, cmsgGroup} {
+		e.seedConv(id, func(lc *model_struct.LocalConversation) { lc.UnreadCount = 5 })
 	}
-	if e.c.MarkAllConversationMessageAsRead(e.ctx) == nil {
-		t.Error("no error for all conversations, the issue looks fixed")
-	}
-	cmsgEq(t, "unread", e.conv(cmsgSingle).UnreadCount, int32(5))
+	e.must(e.c.MarkAllConversationMessageAsRead(e.ctx))
+	cmsgEq(t, "unread", e.conv(cmsgSingle).UnreadCount+e.conv(cmsgGroup).UnreadCount, int32(0))
 }
 
 func TestMarkMessagesAsRead(t *testing.T) {
@@ -285,10 +301,7 @@ func TestKnownIssue_GroupReadNoticeClearsNewerMessages(t *testing.T) {
 	cmsgEq(t, "unread", e.conv(cmsgGroup).UnreadCount, int32(0))
 }
 
-// KNOWN ISSUE, current behavior. Four messages arrived, seq 2 is an own one. After reading up to seq
-// 3 on another device one message is unread. The recorder counts messages of others instead of
-// keeping the highest seq, so the number becomes 0.
-func TestKnownIssue_OwnMessagesBreakUnreadAfterReadElsewhere(t *testing.T) {
+func TestReadFromAnotherDevice_WithOwnMessagesInBetween(t *testing.T) {
 	t.Parallel()
 	e := newCmsgEnv(t)
 	for seq, from := range []string{cmsgPeer, cmsgSelf, cmsgPeer, cmsgPeer} {
@@ -296,23 +309,28 @@ func TestKnownIssue_OwnMessagesBreakUnreadAfterReadElsewhere(t *testing.T) {
 	}
 	cmsgEq(t, "unread before", e.conv(cmsgSingle).UnreadCount, int32(3))
 	e.notify(cmsgReadNotice(cmsgSelf, cmsgSingle, 3, 1, 3))
-	cmsgEq(t, "unread", e.conv(cmsgSingle).UnreadCount, int32(0))
+	cmsgEq(t, "unread", e.conv(cmsgSingle).UnreadCount, int32(1))
 }
 
-// KNOWN ISSUE, current behavior. Reading elsewhere must clear the unread number even when no message
-// has to be marked. The server sends such a notice without seqs, for example after clearing a
-// conversation, and it is dropped.
-func TestKnownIssue_ReadNoticeWithoutSeqsKeepsUnread(t *testing.T) {
+// The server sends such a notice for example after a conversation was cleared on another device.
+func TestReadFromAnotherDevice_WithoutSeqs(t *testing.T) {
 	t.Parallel()
 	e := cmsgRevokeEnv(t)
-	e.c.maxSeqRecorder.Set(cmsgSingle, 3)
 	e.notify(cmsgReadNotice(cmsgSelf, cmsgSingle, 3))
-	cmsgEq(t, "unread", e.conv(cmsgSingle).UnreadCount, int32(2))
+	cmsgEq(t, "unread without a known maximum", e.conv(cmsgSingle).UnreadCount, int32(2))
+	e.c.maxSeqRecorder.Set(cmsgSingle, 3)
+	e.notify(cmsgReadNotice(cmsgSelf, cmsgSingle, 2))
+	cmsgEq(t, "unread", e.conv(cmsgSingle).UnreadCount, int32(1))
+	e.notify(cmsgReadNotice(cmsgSelf, cmsgSingle, 3))
+	cmsgEq(t, "unread", e.conv(cmsgSingle).UnreadCount, int32(0))
+	cmsgEq(t, "changed", e.lastConvs("ConversationChanged")[cmsgSingle].UnreadCount, int32(0))
+	e.rec.reset()
+	e.notify(cmsgReadNotice(cmsgSelf, cmsgSingle, 1)) // late
+	cmsgEq(t, "unread after a late notice", e.conv(cmsgSingle).UnreadCount, int32(0))
+	cmsgEq(t, "events", len(e.rec.names()), 0)
 }
 
-// KNOWN ISSUE, current behavior. Reading elsewhere must be applied although the last message is an own
-// one that the peer has read. The notice is taken as a repeated one and dropped.
-func TestKnownIssue_ReadNoticeIsDroppedAfterAReadOwnMessage(t *testing.T) {
+func TestReadFromAnotherDevice_LastMessageIsAReadOwnOne(t *testing.T) {
 	t.Parallel()
 	e := cmsgRevokeEnv(t)
 	e.c.maxSeqRecorder.Set(cmsgSingle, 4)
@@ -320,8 +338,8 @@ func TestKnownIssue_ReadNoticeIsDroppedAfterAReadOwnMessage(t *testing.T) {
 	own.IsRead = true
 	e.seedMsgs(cmsgSingle, own)
 	e.notify(cmsgReadNotice(cmsgSelf, cmsgSingle, 4, 1, 3))
-	cmsgEq(t, "unread", e.conv(cmsgSingle).UnreadCount, int32(2))
-	cmsgEq(t, "read messages", e.readIDs(cmsgSingle), "m4")
+	cmsgEq(t, "unread", e.conv(cmsgSingle).UnreadCount, int32(0))
+	cmsgEq(t, "read messages", e.readIDs(cmsgSingle), "m1,m3,m4")
 }
 
 // KNOWN ISSUE, current behavior. A receipt must mark the message in any case. When the conversation

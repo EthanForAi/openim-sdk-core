@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -499,41 +500,46 @@ func TestKnownIssue_TimeoutIsReportedAsSuccess(t *testing.T) {
 	cmsgEq(t, "OnError calls", len(cb.errCodes), 0)
 }
 
-// KNOWN ISSUE, current behavior. A forwarded message that times out must end as failed. It is stored
-// with the "sent" status before the request, so the timeout check takes it as delivered and the
-// message stays "sent" although the server never accepted it.
-func TestKnownIssue_ForwardedMessageTimeoutLooksDelivered(t *testing.T) {
+// A forwarded message has the "sent" status before the request, because its files are not uploaded again.
+func TestForwardedMessageTimeoutEndsAsFailed(t *testing.T) {
 	t.Parallel()
-	e := newCmsgEnv(t).connect()
-	e.ws.fail(constant.SendMsg, sdkerrs.NetworkTimeoutError, "timeout")
-	m, err := e.c.CreateForwardMessage(e.ctx, &sdk_struct.MsgStruct{Status: constant.MsgStatusSendSuccess, ContentType: constant.Text,
-		TextElem: &sdk_struct.TextElem{Content: "x"}})
-	e.must(err)
-	id := m.ClientMsgID
-	_, err = e.c.sendMessage(e.sendCtx(cmsgNewCallback()), m, cmsgPeer, "", nil, false)
-	e.must(err)
-	e.pumpUntil("the message to settle", func() bool { return e.sendingRows() == 0 })
-	row := e.message(cmsgSingle, id)
-	cmsgEq(t, "status", row.Status, int32(constant.MsgStatusSendSuccess))
-	cmsgEq(t, "server ID", row.ServerMsgID, "")
+	for sender := range newCmsgEnv(t).senders() {
+		for _, media := range []bool{false, true} {
+			t.Run(fmt.Sprint(sender, " media ", media), func(t *testing.T) {
+				e := newCmsgEnv(t).connect()
+				e.ws.fail(constant.SendMsg, sdkerrs.NetworkTimeoutError, "timeout")
+				original := &sdk_struct.MsgStruct{Status: constant.MsgStatusSendSuccess, ContentType: constant.Text, TextElem: &sdk_struct.TextElem{Content: "x"}}
+				if media {
+					original = &sdk_struct.MsgStruct{Status: constant.MsgStatusSendSuccess, ContentType: constant.Sound, SoundElem: &sdk_struct.SoundElem{SourceURL: "http://cdn/s"}}
+				}
+				m, err := e.c.CreateForwardMessage(e.ctx, original)
+				e.must(err)
+				id := m.ClientMsgID
+				_, _ = e.senders()[sender](e.sendCtx(cmsgNewCallback()), m, cmsgPeer, "", nil, false)
+				e.pumpUntil("the message to settle", func() bool { return e.sendingRows() == 0 })
+				cmsgEq(t, "status", e.message(cmsgSingle, id).Status, int32(constant.MsgStatusSendFailed))
+				e.pump()
+				cmsgEq(t, "preview", e.latest(cmsgSingle).Status, int32(constant.MsgStatusSendFailed))
+			})
+		}
+	}
 }
 
-// KNOWN ISSUE, current behavior. An unsupported content type should be refused before anything is
-// stored, or marked as failed. The row stays in the sending state and a retry is a "repeated message".
-func TestKnownIssue_UnsupportedTypeStaysSending(t *testing.T) {
+func TestUnsupportedTypeIsRefusedBeforeItIsStored(t *testing.T) {
 	t.Parallel()
 	e := newCmsgEnv(t).connect().acceptSends()
 	for sender, send := range e.senders() {
 		t.Run(sender, func(t *testing.T) {
 			m := e.text("x")
 			m.ContentType, m.TextElem, m.MarkdownTextElem = constant.MarkdownText, nil, &sdk_struct.MarkdownTextElem{Content: "# x"}
-			before := e.sendingRows()
-			_, err := send(e.sendCtx(cmsgNewCallback()), m, cmsgPeer, "", nil, false)
-			cmsgEq(t, "code", cmsgErrCode(err), sdkerrs.MsgContentTypeNotSupportError)
-			cmsgEq(t, "status", e.message(cmsgSingle, m.ClientMsgID).Status, int32(constant.MsgStatusSending))
-			cmsgEq(t, "new sending rows", e.sendingRows()-before, 1)
-			_, err = send(e.sendCtx(cmsgNewCallback()), m, cmsgPeer, "", nil, false)
-			cmsgEq(t, "retry", cmsgErrCode(err), sdkerrs.MsgRepeatError)
+			for range 2 {
+				_, err := send(e.sendCtx(cmsgNewCallback()), m, cmsgPeer, "", nil, false)
+				cmsgEq(t, "code", cmsgErrCode(err), sdkerrs.MsgContentTypeNotSupportError)
+			}
+			cmsgEq(t, "sending rows", e.sendingRows(), 0)
+			cmsgEq(t, "stored", len(e.messages(cmsgSingle)), 0)
+			e.pump()
+			cmsgEq(t, "conversation", e.hasConv(cmsgSingle), false)
 		})
 	}
 	cmsgEq(t, "frames", len(e.ws.sent(t)), 0)
@@ -556,16 +562,13 @@ func TestKnownIssue_OnlineOnlyMediaWithoutUploadIsNotSent(t *testing.T) {
 	cmsgEq(t, "frames", len(e.ws.sent(t)), 0)
 }
 
-// KNOWN ISSUE, current behavior. When the own member row is missing the message should be sent with
-// the user nickname. The empty member list is indexed instead and the send goroutine panics, which
-// ends the process because the send workers do not recover.
-func TestKnownIssue_MissingOwnMemberRowPanicsOnSend(t *testing.T) {
+func TestSendWithoutOwnMemberRowUsesTheUserNickname(t *testing.T) {
 	t.Parallel()
 	e := newCmsgEnv(t).connect().acceptSends()
 	e.seedGroup(constant.WorkingGroup, &model_struct.LocalGroupMember{UserID: cmsgPeer})
-	cmsgWantPanic(t, func() {
-		_, _ = e.c.sendMessage(e.sendCtx(cmsgNewCallback()), e.text("x"), "", cmsgGroupID, nil, true)
-	})
+	got, err := e.c.sendMessage(e.sendCtx(cmsgNewCallback()), e.text("x"), "", cmsgGroupID, nil, true)
+	e.must(err)
+	cmsgEq(t, "nickname", got.SenderNickname, "Self")
 }
 
 func TestSendMessage_QuoteCarriesTheSeqOfTheQuotedMessage(t *testing.T) {
@@ -886,21 +889,21 @@ func TestSendQueue_ErrorCallback(t *testing.T) {
 	}
 }
 
-// KNOWN ISSUE, current behavior. A message rejected locally must not delay the next one. It takes a
-// number in the send order that never reaches the connection, so the next message waits for 3 seconds.
-func TestKnownIssue_LocalRejectDelaysTheNextMessage(t *testing.T) {
+func TestLocalRejectDoesNotDelayTheNextMessage(t *testing.T) {
 	t.Parallel()
 	e := newCmsgEnv(t).connect().acceptSends()
-	bad, good := cmsgNewCallback(), cmsgNewCallback()
-	_, err := e.c.SendMessage(e.sendCtx(bad), e.text("no receiver"), "", "", nil, true)
+	good := cmsgNewCallback()
+	start := time.Now()
+	for range 3 {
+		bad := cmsgNewCallback()
+		_, err := e.c.SendMessage(e.sendCtx(bad), e.text("no receiver"), "", "", nil, true)
+		e.must(err)
+	}
+	_, err := e.c.SendMessage(e.sendCtx(good), e.text("x"), cmsgPeer, "", nil, true)
 	e.must(err)
-	bad.wait(t)
-	_, err = e.c.SendMessage(e.sendCtx(good), e.text("x"), cmsgPeer, "", nil, true)
-	e.must(err)
-	select {
-	case <-e.ws.arrived:
-		t.Error("the message was sent at once, the issue looks fixed")
-	case <-time.After(150 * time.Millisecond):
+	good.wait(t)
+	if d := time.Since(start); d > 2*time.Second {
+		t.Errorf("the message waited %v", d)
 	}
 }
 

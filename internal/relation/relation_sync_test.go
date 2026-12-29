@@ -226,9 +226,7 @@ func TestBlackSync_ReadsAllPages(t *testing.T) {
 	f.equal("pages", f.api.count(api.GetBlackList.Route()), 2)
 }
 
-// KNOWN ISSUE, current behavior. UpdateBlack skips empty fields, so an extension field that was emptied on
-// the server is never emptied locally, and every sync tries the same update again. It should become empty.
-func TestKnownIssue_EmptiedBlackFieldKeepsItsOldValue(t *testing.T) {
+func TestBlackSync_EmptiedFieldBecomesEmpty(t *testing.T) {
 	f := newRelFixture(t)
 	f.seedBlacks("bob")
 	emptied := relBlack("bob")
@@ -237,7 +235,7 @@ func TestKnownIssue_EmptiedBlackFieldKeepsItsOldValue(t *testing.T) {
 	f.must(f.r.SyncAllBlackList(f.ctx))
 	list, err := f.r.GetBlackList(f.ctx)
 	f.must(err)
-	f.equal("ex", list[0].Ex, "ex")
+	f.equal("ex", list[0].Ex, "")
 }
 
 func TestNotification_WhichOnesSyncTheFriends(t *testing.T) {

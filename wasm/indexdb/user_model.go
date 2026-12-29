@@ -54,7 +54,7 @@ func (l *LocalUsers) GetLoginUser(ctx context.Context, userID string) (*model_st
 			result.CreateTime = temp.CreateTime
 			result.AppMangerLevel = temp.AppMangerLevel
 			result.Ex = temp.Ex
-			result.AttachedInfo = temp.Ex
+			result.AttachedInfo = temp.AttachedInfo
 			result.GlobalRecvMsgOpt = temp.GlobalRecvMsgOpt
 			return &result, err
 		} else {
@@ -89,7 +89,7 @@ func (l *LocalUsers) InsertLoginUser(ctx context.Context, user *model_struct.Loc
 	temp.CreateTime = user.CreateTime
 	temp.AppMangerLevel = user.AppMangerLevel
 	temp.Ex = user.Ex
-	temp.AttachedInfo = user.Ex
+	temp.AttachedInfo = user.AttachedInfo
 	temp.GlobalRecvMsgOpt = user.GlobalRecvMsgOpt
 	_, err := exec.Exec(utils.StructToJsonString(temp))
 	return err
