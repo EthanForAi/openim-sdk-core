@@ -9,7 +9,8 @@ func TestGetType(t *testing.T) {
 		want string
 	}{
 		{"extension", []string{"png"}, "image/png"}, {"with dot", []string{".jpg"}, "image/jpeg"}, {"upper case", []string{".PNG"}, "image/png"},
-		{"single letter with dot", []string{".c"}, "text/x-csrc"}, {"single letter", []string{"c"}, "text/x-csrc"}, {"only slash", []string{"/"}, ""}, {"ready made type", []string{"image/custom"}, "image/custom"},
+		{"single letter with dot", []string{".c"}, "text/x-csrc"}, {"single letter", []string{"c"}, "text/x-csrc"}, {"upper case letter", []string{"H"}, "text/x-chdr"},
+		{"ready made type", []string{"image/custom"}, "image/custom"},
 		{"first known value wins", []string{"", "unknown", "mp4", "png"}, "video/mp4"}, {"type before extension", []string{"a/b", "png"}, "a/b"},
 		{"slash at the start", []string{"/png"}, ""}, {"slash at the end", []string{"png/"}, ""}, {"unknown", []string{"xyz"}, ""},
 		{"file name is not an extension", []string{"a.png"}, ""}, {"double dot", []string{"..png"}, ""}, {"only dot", []string{"."}, ""}, {"none", nil, ""},
