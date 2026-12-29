@@ -2,6 +2,7 @@ package conversation_msg
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
@@ -513,18 +514,43 @@ func TestKnownIssue_PrivateMessageWithoutAttachedInfoPanics(t *testing.T) {
 	})
 }
 
-// KNOWN ISSUE, current behavior. A message the server stored twice must be shown and counted once,
-// and both seqs must be stored. When both copies arrive in one batch it is shown and counted twice,
-// and the second seq is lost.
-func TestKnownIssue_DuplicateWithinOneBatchIsCountedTwice(t *testing.T) {
+// Both seqs are stored, so that the second one is not pulled again.
+func TestDuplicateWithinOneBatchIsShownOnce(t *testing.T) {
 	t.Parallel()
-	e := newCmsgEnv(t)
-	again := cmsgData(cmsgSingle, cmsgPeer, 1)
-	again.Seq = 2
-	e.receive(cmsgSingle, cmsgData(cmsgSingle, cmsgPeer, 1), again)
-	cmsgEq(t, "callbacks", len(e.rec.of("RecvNew")), 2)
-	cmsgEq(t, "unread", e.conv(cmsgSingle).UnreadCount, int32(2))
-	cmsgEq(t, "rows", len(e.messages(cmsgSingle)), 1)
+	for name, from := range map[string]string{"from the peer": cmsgPeer, "own": cmsgSelf} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			e := newCmsgEnv(t)
+			again := cmsgData(cmsgSingle, from, 1)
+			again.Seq = 2
+			e.receive(cmsgSingle, cmsgData(cmsgSingle, from, 1), again, cmsgData(cmsgSingle, cmsgPeer, 3))
+			cmsgEq(t, "callbacks", cmsgIDs(t, e.rec.of("RecvNew")), "m1,m3")
+			unread := int32(1)
+			if from == cmsgPeer {
+				unread = 2
+			}
+			cmsgEq(t, "unread", e.conv(cmsgSingle).UnreadCount, unread)
+			var seqs []int64
+			for _, m := range e.messages(cmsgSingle) {
+				seqs = append(seqs, m.Seq)
+			}
+			slices.Sort(seqs)
+			cmsgEq(t, "seqs", fmt.Sprint(seqs), "[1 2 3]")
+			cmsgEq(t, "history", len(e.history(false, "", 10).MessageList), 2)
+		})
+	}
+	t.Run("own message from this device", func(t *testing.T) {
+		t.Parallel()
+		e := cmsgRevokeEnv(t)
+		local := cmsgLog(cmsgSingle, cmsgSelf, 4)
+		local.Seq = 0
+		e.seedMsgs(cmsgSingle, local)
+		again := cmsgData(cmsgSingle, cmsgSelf, 4)
+		again.Seq = 5
+		e.receive(cmsgSingle, cmsgData(cmsgSingle, cmsgSelf, 4), again)
+		cmsgEq(t, "seq", e.message(cmsgSingle, "m4").Seq, int64(4))
+		cmsgEq(t, "rows", len(e.messages(cmsgSingle)), 5)
+	})
 }
 
 func TestReceivedStreamMessageIsStoredWithItsContent(t *testing.T) {
@@ -555,12 +581,12 @@ func TestMaxSeqRecorder(t *testing.T) {
 	t.Parallel()
 	r := NewMaxSeqRecorder()
 	cmsgEq(t, "unknown", r.Get("a"), int64(0))
-	cmsgEq(t, "first message", r.IsNewMsg("a", 1), true)
-	cmsgEq(t, "seq zero", r.IsNewMsg("a", 0), false)
 	r.Set("a", 5)
-	r.Incr("a", 2)
-	cmsgEq(t, "value", r.Get("a"), int64(7))
-	cmsgEq(t, "equal", r.IsNewMsg("a", 7), false)
-	cmsgEq(t, "larger", r.IsNewMsg("a", 8), true)
+	r.Raise("a", 4)
+	cmsgEq(t, "lower seq", r.Get("a"), int64(5))
+	r.Raise("a", 7)
+	cmsgEq(t, "higher seq", r.Get("a"), int64(7))
+	r.Set("a", 3) // the server decides
+	cmsgEq(t, "after a sync", r.Get("a"), int64(3))
 	cmsgEq(t, "other conversation", r.Get("b"), int64(0))
 }

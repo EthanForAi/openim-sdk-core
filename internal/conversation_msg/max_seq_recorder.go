@@ -38,15 +38,9 @@ func (m *MaxSeqRecorder) Set(conversationID string, seq int64) {
 	m.seqs[conversationID] = seq
 }
 
-func (m *MaxSeqRecorder) Incr(conversationID string, num int64) {
+// Raise stores seq if it is higher than the known one.
+func (m *MaxSeqRecorder) Raise(conversationID string, seq int64) {
 	m.lock.Lock()
 	defer m.lock.Unlock()
-	m.seqs[conversationID] += num
-}
-
-func (m *MaxSeqRecorder) IsNewMsg(conversationID string, seq int64) bool {
-	m.lock.RLock()
-	defer m.lock.RUnlock()
-	currentSeq := m.seqs[conversationID]
-	return seq > currentSeq
+	m.seqs[conversationID] = max(m.seqs[conversationID], seq)
 }
