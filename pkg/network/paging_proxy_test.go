@@ -305,8 +305,6 @@ func TestHTTPClient_SocksProxyResolvesNames(t *testing.T) {
 	if err := SetHTTPConfig("socks5://" + addr); err != nil {
 		t.Fatal(err)
 	}
-	// Proxy variables of this machine must not decide the result, see the known issue below.
-	GetHttpClient().Transport.(*http.Transport).Proxy = nil
 	resp, err := CallApi[httpReply](httpCtx("http://api.invalid"), "/x", nil)
 	if err != nil || resp.Name != "via socks" {
 		t.Fatalf("resp %v, error %v", resp, err)
@@ -319,16 +317,20 @@ func TestHTTPClient_SocksProxyResolvesNames(t *testing.T) {
 	}
 }
 
-// KNOWN ISSUE, current behavior. With a SOCKS proxy configured the transport still follows HTTP_PROXY and HTTPS_PROXY, so the
-// SOCKS server is asked to connect to the proxy named there instead of the API server, and requests fail when it cannot.
-// The WebSocket dialer is not affected. Right behavior: a configured proxy replaces the environment, Transport.Proxy is nil.
-func TestKnownIssue_HTTPClientSocksProxyStillFollowsEnvironmentProxy(t *testing.T) {
+// Otherwise the SOCKS server would be asked to connect to the proxy named in HTTP_PROXY instead of the API server.
+func TestHTTPClient_SocksProxyReplacesTheEnvironmentProxy(t *testing.T) {
 	httpKeepConfig(t)
 	if err := SetHTTPConfig("socks5://127.0.0.1:1"); err != nil {
 		t.Fatal(err)
 	}
+	if GetHttpClient().Transport.(*http.Transport).Proxy != nil {
+		t.Fatal("the environment is still used")
+	}
+	if err := SetHTTPConfig(""); err != nil {
+		t.Fatal(err)
+	}
 	if GetHttpClient().Transport.(*http.Transport).Proxy == nil {
-		t.Fatal("the environment is ignored now, the issue is fixed")
+		t.Fatal("without a configured proxy the environment must be used")
 	}
 }
 

@@ -38,7 +38,11 @@ func CopyFile(srcName string, dstName string) (written int64, err error) {
 			dst.Close()
 		}
 	}()
-	return io.Copy(dst, src)
+	written, err = io.Copy(dst, src)
+	if err != nil {
+		return
+	}
+	return written, dst.Truncate(written) // the old content may be longer
 }
 
 func FileTmpPath(fullPath, dbPrefix string) string {

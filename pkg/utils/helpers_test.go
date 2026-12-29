@@ -176,10 +176,8 @@ func TestUtils_Files(t *testing.T) {
 	}
 }
 
-// KNOWN ISSUE, current behavior. CopyFile does not truncate an existing target. The temporary copy of a media file has a fixed
-// name per source path, so sending an edited, shorter file from the same path sends the new bytes plus the old tail.
-// Right behavior: the target equals the source.
-func TestKnownIssue_UtilsCopyFileKeepsTailOfLongerTarget(t *testing.T) {
+// The temporary copy of a media file has a fixed name per source path, so a shorter file replaces a longer one.
+func TestUtils_CopyFileReplacesALongerTarget(t *testing.T) {
 	dir := t.TempDir()
 	src, dst := filepath.Join(dir, "a"), filepath.Join(dir, "b")
 	for _, content := range []string{"long old content", "new"} {
@@ -190,8 +188,14 @@ func TestKnownIssue_UtilsCopyFileKeepsTailOfLongerTarget(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if got, _ := os.ReadFile(dst); string(got) != "newg old content" {
-		t.Errorf("copy = %q; if it is %q the issue is fixed", got, "new")
+	if got, _ := os.ReadFile(dst); string(got) != "new" {
+		t.Errorf("copy = %q", got)
+	}
+	if _, err := CopyFile(dst, dst); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := os.ReadFile(dst); string(got) != "new" {
+		t.Errorf("copied onto itself = %q", got)
 	}
 }
 
