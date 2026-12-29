@@ -181,16 +181,17 @@ func TestLocalDBBlack_InsertQueryDelete(t *testing.T) {
 	ldbIDs(t, "left", list, ldbBlackID, "b2")
 }
 
-// KNOWN ISSUE, current behavior. The syncer passes the whole server row, but UpdateBlack skips zero values, unlike
-// UpdateFriend and UpdateGroup. Right behavior: a face URL or ex cleared on the server is cleared locally too.
-func TestKnownIssue_LocalDBUpdateBlackCannotClearFields(t *testing.T) {
+func TestLocalDBBlack_UpdateClearsFields(t *testing.T) {
 	ctx := context.Background()
 	d := ldbNew(t)
 	ldbNoErr(t, d.InsertBlack(ctx, &ldbBlackRow{OwnerUserID: ldbUser, BlockUserID: "b", Nickname: "n", FaceURL: "old", Ex: "old"}))
 	ldbNoErr(t, d.UpdateBlack(ctx, &ldbBlackRow{OwnerUserID: ldbUser, BlockUserID: "b", Nickname: "n"}))
 	b, err := d.GetBlackInfoByBlockUserID(ctx, "b")
 	ldbNoErr(t, err)
-	ldbEqual(t, "stale fields", b.FaceURL+","+b.Ex, "old,old")
+	ldbEqual(t, "row", *b, ldbBlackRow{OwnerUserID: ldbUser, BlockUserID: "b", Nickname: "n"})
+	if err := d.UpdateBlack(ctx, &ldbBlackRow{OwnerUserID: ldbUser, BlockUserID: "none"}); err == nil {
+		t.Error("updating a missing row succeeded")
+	}
 }
 
 func TestLocalDBGroup_InsertUpdateDelete(t *testing.T) {

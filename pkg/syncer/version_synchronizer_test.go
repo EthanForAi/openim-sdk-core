@@ -455,11 +455,8 @@ func TestCheckVersionSync_FailureKeepsTheOldVersion(t *testing.T) {
 	}
 }
 
-// KNOWN ISSUE, current behavior. SetVersionSync skips zero fields, and the server sends "null" when the
-// list is empty, so after a full sync that finds nothing the old IDs stay in the record while the new
-// version is saved. No later sync repairs it: a group that was left still counts as joined.
-// The ID list should be empty.
-func TestKnownIssue_FullSyncToEmptyKeepsOldIDs(t *testing.T) {
+// The server sends "null" when the list is empty.
+func TestIncrementalSync_FullSyncToEmptyEmptiesTheIDs(t *testing.T) {
 	f := newVerFixture(t)
 	f.store("v1", 3, "a", "b")
 	f.fullIDs = nil
@@ -468,7 +465,7 @@ func TestKnownIssue_FullSyncToEmptyKeepsOldIDs(t *testing.T) {
 		t.Fatal(err)
 	}
 	wantEqual(t, "rows", f.local, map[string]string{})
-	f.wantRecord("v2", 5, "a", "b")
+	f.wantRecord("v2", 5)
 }
 
 // KNOWN ISSUE, current behavior. A pushed insert is appended to the ID list without checking that the ID
