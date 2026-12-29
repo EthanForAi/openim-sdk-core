@@ -332,7 +332,7 @@ func MsgStructToLocalChatLog(message *sdk_struct.MsgStruct) *model_struct.LocalC
 		localMessage.Content = utils.StructToJsonString(message.CardElem)
 	case constant.Location:
 		localMessage.Content = utils.StructToJsonString(message.LocationElem)
-	case constant.Custom:
+	case constant.Custom, constant.CustomMsgNotTriggerConversation, constant.CustomMsgOnlineOnly:
 		localMessage.Content = utils.StructToJsonString(message.CustomElem)
 	case constant.Quote:
 		localMessage.Content = utils.StructToJsonString(message.QuoteElem)
@@ -342,6 +342,10 @@ func MsgStructToLocalChatLog(message *sdk_struct.MsgStruct) *model_struct.LocalC
 		localMessage.Content = utils.StructToJsonString(message.AdvancedTextElem)
 	case constant.MarkdownText:
 		localMessage.Content = utils.StructToJsonString(message.MarkdownTextElem)
+	case constant.Stream:
+		localMessage.Content = utils.StructToJsonString(message.StreamElem)
+	case constant.Typing:
+		localMessage.Content = utils.StructToJsonString(message.TypingElem)
 	default:
 		localMessage.Content = utils.StructToJsonString(message.NotificationElem)
 	}

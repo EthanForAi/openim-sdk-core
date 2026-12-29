@@ -9,6 +9,7 @@ import (
 
 	"github.com/openimsdk/openim-sdk-core/v3/pkg/constant"
 	"github.com/openimsdk/openim-sdk-core/v3/pkg/db/model_struct"
+	"github.com/openimsdk/openim-sdk-core/v3/pkg/utils"
 	"github.com/openimsdk/openim-sdk-core/v3/sdk_struct"
 	pbConversation "github.com/openimsdk/protocol/conversation"
 	"github.com/openimsdk/protocol/sdkws"
@@ -142,7 +143,7 @@ func TestRelationAndUser_AllFields(t *testing.T) {
 	convEqual(t, LocalUserToPublic(local), &sdk_struct.PublicUser{UserID: "u1", Nickname: "nick", FaceURL: "face", Ex: "ex", CreateTime: 1})
 }
 
-// convContents has one message of every content type, except those in the known issue below.
+// convContents has one message of every content type.
 func convContents() map[string]*sdk_struct.MsgStruct {
 	return map[string]*sdk_struct.MsgStruct{
 		"text":          {ContentType: constant.Text, TextElem: &sdk_struct.TextElem{Content: "hello \"quoted\" \n <b>"}},
@@ -161,6 +162,8 @@ func convContents() map[string]*sdk_struct.MsgStruct {
 		"face":          {ContentType: constant.Face, FaceElem: &sdk_struct.FaceElem{Index: 2, Data: "f"}},
 		"advanced text": {ContentType: constant.AdvancedText, AdvancedTextElem: &sdk_struct.AdvancedTextElem{Text: "a"}},
 		"markdown":      {ContentType: constant.MarkdownText, MarkdownTextElem: &sdk_struct.MarkdownTextElem{Content: "# t"}},
+		"stream":        {ContentType: constant.Stream, StreamElem: &sdk_struct.StreamElem{Type: "ai", Content: "hello", Packets: []string{"a", "b"}, End: true}},
+		"typing":        {ContentType: constant.Typing, TypingElem: &sdk_struct.TypingElem{MsgTips: "yes"}},
 		"notification":  {ContentType: constant.GroupCreatedNotification, NotificationElem: &sdk_struct.NotificationElem{Detail: "{}"}},
 	}
 }
@@ -173,28 +176,13 @@ func TestMessage_SavedAndLoadedUnchanged(t *testing.T) {
 			msg.SenderPlatformID, msg.SenderNickname, msg.SenderFaceURL = 5, "nick", "face"
 			msg.Seq, msg.IsRead, msg.Status, msg.Ex, msg.LocalEx = 7, true, constant.MsgStatusSendSuccess, "ex", "local ex"
 
+			msg.AttachedInfoElem = &sdk_struct.AttachedInfoElem{IsPrivateChat: true, BurnDuration: 30}
+
 			got := LocalChatLogToMsgStruct(MsgStructToLocalChatLog(msg))
+			msg.AttachedInfo = utils.StructToJsonString(msg.AttachedInfoElem)
 			convEqual(t, got, msg)
 		})
 	}
-}
-
-// KNOWN ISSUE, current behavior. MsgStructToLocalChatLog has no case for Stream and Typing although
-// PopulateMsgStructByContentType reads both. The content is saved as "null", so a received stream message
-// has lost its type, text and packets when the history is read. It should be saved like the other types.
-func TestKnownIssue_StreamContentIsNotSaved(t *testing.T) {
-	stream := &sdk_struct.MsgStruct{ContentType: constant.Stream,
-		Content: `{"type":"ai","content":"hello","packets":["a","b"],"end":true}`}
-	if err := PopulateMsgStructByContentType(stream); err != nil {
-		t.Fatal(err)
-	}
-	convEqual(t, stream.StreamElem, &sdk_struct.StreamElem{Type: "ai", Content: "hello", Packets: []string{"a", "b"}, End: true})
-	saved := MsgStructToLocalChatLog(stream)
-	convEqual(t, saved.Content, "null")
-	convEqual(t, LocalChatLogToMsgStruct(saved).StreamElem, &sdk_struct.StreamElem{})
-
-	typing := &sdk_struct.MsgStruct{ContentType: constant.Typing, TypingElem: &sdk_struct.TypingElem{MsgTips: "yes"}}
-	convEqual(t, MsgStructToLocalChatLog(typing).Content, "null")
 }
 
 func TestMessage_ContentTypesFromServerJSON(t *testing.T) {
@@ -320,23 +308,9 @@ func TestMsgStructToMsgData_AtUserList(t *testing.T) {
 	}
 }
 
-// KNOWN ISSUE, current behavior. The converters check the outer pointer but not the nested one, so a
-// response without user or group info panics. The nested fields should stay empty.
-func TestKnownIssue_NestedNilPanics(t *testing.T) {
-	tests := map[string]func(){
-		"group request without group": func() { ServerGroupRequestToLocal(&sdkws.GroupRequest{UserInfo: &sdkws.PublicUserInfo{}}) },
-		"group request without user":  func() { ServerGroupRequestToLocal(&sdkws.GroupRequest{GroupInfo: &sdkws.GroupInfo{}}) },
-		"friend without user":         func() { ServerFriendToLocal(&sdkws.FriendInfo{}) },
-		"black without user":          func() { ServerBlackToLocal(&sdkws.BlackInfo{}) },
-	}
-	for name, convert := range tests {
-		t.Run(name, func(t *testing.T) {
-			defer func() {
-				if recover() == nil {
-					t.Fatal("no panic: nested nil is handled now, update this test")
-				}
-			}()
-			convert()
-		})
-	}
+func TestNestedNilLeavesTheFieldsEmpty(t *testing.T) {
+	convEqual(t, ServerGroupRequestToLocal(&sdkws.GroupRequest{UserInfo: &sdkws.PublicUserInfo{UserID: "u"}, ReqMsg: "m"}), &model_struct.LocalGroupRequest{UserID: "u", ReqMsg: "m"})
+	convEqual(t, ServerGroupRequestToLocal(&sdkws.GroupRequest{GroupInfo: &sdkws.GroupInfo{GroupID: "g"}, ReqMsg: "m"}), &model_struct.LocalGroupRequest{GroupID: "g", ReqMsg: "m"})
+	convEqual(t, ServerFriendToLocal(&sdkws.FriendInfo{Remark: "r"}), &model_struct.LocalFriend{Remark: "r"})
+	convEqual(t, ServerBlackToLocal(&sdkws.BlackInfo{Ex: "e"}), &model_struct.LocalBlack{Ex: "e"})
 }

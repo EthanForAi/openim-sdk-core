@@ -341,16 +341,16 @@ func TestReinstallShowsConversationsNextToAnUnknownOne(t *testing.T) {
 	}
 }
 
-// KNOWN ISSUE, current behavior. Attached info such as the private chat setting must survive a
-// reinstallation. It is not read from the server message, so "null" is stored.
-func TestKnownIssue_ReinstallDropsAttachedInfo(t *testing.T) {
+func TestReinstallKeepsAttachedInfo(t *testing.T) {
 	t.Parallel()
 	e := newCmsgEnv(t)
 	e.seedConv(cmsgSingle, nil)
 	m := cmsgData(cmsgSingle, cmsgPeer, 1)
 	m.AttachedInfo = `{"isPrivateChat":true,"burnDuration":30}`
 	e.reinstall(1, map[string]*sdkws.PullMsgs{cmsgSingle: {Msgs: []*sdkws.MsgData{m}}})
-	cmsgEq(t, "attached info", e.message(cmsgSingle, "m1").AttachedInfo, "null")
+	a := cmsgDecode[sdk_struct.AttachedInfoElem](t, e.message(cmsgSingle, "m1").AttachedInfo)
+	cmsgEq(t, "private", a.IsPrivateChat, true)
+	cmsgEq(t, "burn duration", a.BurnDuration, int32(30))
 }
 
 func TestNotifications_RoutingAndSeq(t *testing.T) {

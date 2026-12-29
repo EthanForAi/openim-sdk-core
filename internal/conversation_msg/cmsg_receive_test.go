@@ -527,16 +527,14 @@ func TestKnownIssue_DuplicateWithinOneBatchIsCountedTwice(t *testing.T) {
 	cmsgEq(t, "rows", len(e.messages(cmsgSingle)), 1)
 }
 
-// KNOWN ISSUE, current behavior. A stored stream message must keep its text. The conversion has no
-// case for the type, so "null" is stored and the message is empty after a restart.
-func TestKnownIssue_ReceivedStreamMessageIsStoredWithoutContent(t *testing.T) {
+func TestReceivedStreamMessageIsStoredWithItsContent(t *testing.T) {
 	t.Parallel()
 	e := newCmsgEnv(t)
 	m := cmsgData(cmsgSingle, cmsgPeer, 1)
 	m.ContentType, m.Content = constant.Stream, []byte(`{"type":"t","content":"hello","packets":[],"end":true}`)
 	e.receive(cmsgSingle, m)
 	cmsgEq(t, "shown", cmsgDecode[sdk_struct.MsgStruct](t, e.rec.of("RecvNew")[0]).StreamElem.Content, "hello")
-	cmsgEq(t, "stored", e.message(cmsgSingle, "m1").Content, "null")
+	cmsgEq(t, "stored", e.message(cmsgSingle, "m1").Content, string(m.Content))
 }
 
 // KNOWN ISSUE, current behavior. The seq of an own message must be stored in any case. After the

@@ -22,6 +22,7 @@ import (
 	"github.com/openimsdk/openim-sdk-core/v3/pkg/db/db_interface"
 	"github.com/openimsdk/openim-sdk-core/v3/pkg/db/model_struct"
 	"github.com/openimsdk/openim-sdk-core/v3/pkg/page"
+	"github.com/openimsdk/openim-sdk-core/v3/pkg/sdkerrs"
 	"github.com/openimsdk/openim-sdk-core/v3/pkg/syncer"
 	pbConversation "github.com/openimsdk/protocol/conversation"
 	"github.com/openimsdk/protocol/msg"
@@ -551,7 +552,7 @@ func (c *Conversation) doMsgSyncByReinstalled(c2v common.Cmd2Value) {
 			}
 			msg.Status = constant.MsgStatusSendSuccess
 
-			err := msgHandleByContentType(msg)
+			err := converter.PopulateMsgStructByContentType(msg)
 			if err != nil {
 				log.ZError(ctx, "Parsing data error:", err, "type: ", msg.ContentType, "msg", msg)
 				continue
@@ -950,8 +951,11 @@ func (c *Conversation) getUserNameAndFaceURL(ctx context.Context, userID string)
 		return faceURL, name, nil
 	}
 	userInfo, err := c.user.GetUserInfoWithCache(ctx, userID)
-	if err != nil {
+	if sdkerrs.ErrUserIDNotFound.Is(err) {
 		return "", "", nil
+	}
+	if err != nil {
+		return "", "", err
 	}
 	return userInfo.FaceURL, userInfo.Nickname, nil
 }

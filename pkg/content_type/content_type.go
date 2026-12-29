@@ -75,7 +75,7 @@ var ext = map[string]string{
 
 func GetType(val ...string) string {
 	for _, s := range val {
-		if len(s) > 1 {
+		if s != "" {
 			if i := strings.IndexByte(s, '/'); i > 0 && i < len(s)-1 {
 				return s
 			}
