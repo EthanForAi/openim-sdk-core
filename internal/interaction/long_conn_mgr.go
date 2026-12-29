@@ -156,6 +156,18 @@ func (c *LongConnMgr) RegisterSendOrder(lane ccontext.SendOrderLane, seq int64, 
 	// no-op after simplification
 }
 
+// SkipSendOrder tells the write loop that the message with this number will not come, so that the next ones do not wait
+// for it. ctx must end when the user logs out.
+func (c *LongConnMgr) SkipSendOrder(ctx context.Context, order *ccontext.SendOrderInfo) {
+	if ctx.Err() != nil {
+		return
+	}
+	select {
+	case <-ctx.Done():
+	case c.send <- Message{Order: order}:
+	}
+}
+
 // SetListener sets the user's listener.
 func (c *LongConnMgr) SetListener(listener func() open_im_sdk_callback.OnConnListener) {
 	c.listener = listener
@@ -408,6 +420,9 @@ func laneByType(laneType ccontext.SendOrderLane, textLane, mediaLane *laneState)
 }
 
 func (c *LongConnMgr) dispatchMessage(message Message) {
+	if message.Resp == nil { // see SkipSendOrder
+		return
+	}
 	log.ZDebug(c.ctx, "writePump recv message", "reqIdentifier", message.Message.ReqIdentifier,
 		"operationID", message.Message.OperationID, "sendID", message.Message.SendID)
 	resp, err := c.sendAndWaitResp(&message.Message)

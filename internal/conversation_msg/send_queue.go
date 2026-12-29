@@ -126,6 +126,9 @@ func (m *messageSender) worker() {
 
 func (m *messageSender) runTask(task *sendTask) {
 	msg, err := task.exec(task.ctx)
+	if order, ok := ccontext.GetSendOrderInfo(task.ctx); ok && !order.Submitted {
+		m.conversation.LongConnMgr.SkipSendOrder(task.ctx, order)
+	}
 	if task.lane == ccontext.SendOrderLaneMedia && task.mediaSize > 0 && err == nil && task.ordered {
 		m.estimator.Update(task.mediaSize, time.Since(task.enqueueAt))
 	}
