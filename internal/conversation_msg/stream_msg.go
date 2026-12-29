@@ -108,6 +108,11 @@ func (x *streamHandler) syncStreamMsg(ctx context.Context, conversationID string
 	}
 	resp, err := x.c.getStreamMsg(ctx, req)
 	if err != nil {
+		x.lock.Lock()
+		defer x.lock.Unlock()
+		if sp, getErr := x.getMsg(ctx, conversationID, clientMsgID); getErr == nil {
+			sp.Syncing = false // so that the next notice or look at the history tries again
+		}
 		return err
 	}
 	tips := &sdkws.StreamMsgTips{
@@ -225,10 +230,14 @@ func (x *streamHandler) doTips(ctx context.Context, tips *sdkws.StreamMsgTips, i
 		}
 		return nil
 	}
-	sp.Packet.Packets = sp.Packet.Packets[:tips.StartIndex]
 	for i, packet := range tips.Packets {
-		delete(sp.Cache, int(tips.StartIndex)+i)
-		sp.Packet.Packets = append(sp.Packet.Packets, packet)
+		index := int(tips.StartIndex) + i
+		delete(sp.Cache, index)
+		if index < len(sp.Packet.Packets) { // a late or repeated notice, the packets after it stay
+			sp.Packet.Packets[index] = packet
+		} else {
+			sp.Packet.Packets = append(sp.Packet.Packets, packet)
+		}
 	}
 	for i := len(sp.Packet.Packets); ; i++ {
 		pkt, ok := sp.Cache[i]
