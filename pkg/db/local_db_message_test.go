@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"slices"
 	"testing"
+	"time"
 
 	"gorm.io/gorm"
 
@@ -98,52 +99,277 @@ func TestLocalDBMessage_ConversationIDWithSpecialCharacters(t *testing.T) {
 	}
 }
 
-// KNOWN ISSUE, current behavior. The table name is built from the conversation ID without quoting it: gorm splits a name
-// at a dot and takes a name with a space or backtick as raw SQL. The server allows these characters in user and group
-// IDs. Right behavior: every ID maps to one quoted table name and messages can be stored.
-func TestKnownIssue_LocalDBMessageCannotBeStoredForSomeConversationIDs(t *testing.T) {
+func TestLocalDBMessage_StoredForEveryConversationID(t *testing.T) {
 	ctx := context.Background()
-	for _, id := range []string{"si_john.doe_self", "si_john.m.doe_self", "si_john doe_self", "sg_a`b", `sg_a"b`} {
+	for _, id := range []string{"si_john.doe_self", "si_john.m.doe_self", "si_john doe_self", "sg_a`b", `sg_a"b`, "sg_a``b", `sg_a""b`,
+		"sg_`a`", `sg_"a"`, "sg_a?b", "sg_a?b??", "sg_a@name", "sg_a b AS c", "sg_[a]", `sg_a\b`, "sg_a\nb", "sg_a.b c`d\"e", ".", " ", "`", `"`, ""} {
+		t.Run(id, func(t *testing.T) {
+			dir := t.TempDir()
+			d := ldbOpen(t, dir, ldbUser)
+			ldbSeedMsgs(t, d, id, &model_struct.LocalChatLog{ClientMsgID: "m", SendID: "a", Seq: 3, SendTime: 5, Status: 2, ContentType: 101, Content: "x"})
+			ldbUseConversation(t, d, id, "m", 3)
+			// The table is found again after a restart.
+			ldbNoErr(t, d.Close(ctx))
+			d = ldbOpen(t, dir, ldbUser)
+			ldbEqual(t, "seq", ldbGetMsg(t, d, id, "m").Seq, int64(3))
+		})
+	}
+}
+
+// ldbUseConversation calls every method that works on the message table of one conversation and does not delete.
+func ldbUseConversation(t *testing.T, d *DataBase, id, msgID string, seq int64) {
+	t.Helper()
+	ctx := context.Background()
+	one := func(what string, list []*model_struct.LocalChatLog, err error) {
+		t.Helper()
+		ldbNoErr(t, err)
+		ldbIDs(t, what, list, ldbMsgID, msgID)
+	}
+	maxSeq := func(what string, got int64, err error) {
+		t.Helper()
+		ldbNoErr(t, err)
+		ldbEqual(t, what, got, seq)
+	}
+	ldbNoErr(t, d.InsertMessage(ctx, id, &model_struct.LocalChatLog{ClientMsgID: "tmp", SendID: ldbUser, Status: 1}))
+	ldbNoErr(t, d.UpdateMessageTimeAndStatus(ctx, id, "tmp", "s", 1, 3))
+	ldbNoErr(t, d.DeleteConversationMsgs(ctx, id, []string{"tmp"}))
+	ldbNoErr(t, d.DeleteConversationMsgsBySeqs(ctx, id, []int64{99}))
+	ldbNoErr(t, d.UpdateMessage(ctx, id, &model_struct.LocalChatLog{ClientMsgID: msgID, Ex: "e"}))
+	ldbNoErr(t, d.UpdateMessageBySeq(ctx, id, &model_struct.LocalChatLog{Seq: seq, Ex: "e"}))
+	ldbNoErr(t, d.UpdateColumnsMessage(ctx, id, msgID, map[string]any{"local_ex": "l"}))
+	ldbNoErr(t, d.UpdateMsgSenderFaceURLAndSenderNickname(ctx, id, "a", "f", "n"))
+	unread, err := d.GetUnreadMessage(ctx, id)
+	one("unread", unread, err)
+	n, err := d.MarkConversationMessageAsReadBySeqs(ctx, id, []int64{seq})
+	ldbNoErr(t, err)
+	ldbEqual(t, "marked by seq", n, int64(1))
+	ldbNoErr(t, d.UpdateColumnsMessage(ctx, id, msgID, map[string]any{"is_read": false}))
+	n, err = d.MarkConversationMessageAsReadDB(ctx, id, []string{msgID})
+	ldbNoErr(t, err)
+	ldbEqual(t, "marked by ID", n, int64(1))
+	ldbNoErr(t, d.UpdateColumnsMessage(ctx, id, msgID, map[string]any{"is_read": false}))
+	n, err = d.MarkConversationAllMessageAsRead(ctx, id)
+	ldbNoErr(t, err)
+	ldbEqual(t, "all marked", n, int64(1))
+
+	bySeq, err := d.GetMessageBySeq(ctx, id, seq)
+	ldbNoErr(t, err)
+	ldbEqual(t, "by seq", bySeq.ClientMsgID+bySeq.SenderNickname, msgID+"n")
+	latest, err := d.GetLatestValidServerMessage(ctx, id, 0, false)
+	ldbNoErr(t, err)
+	ldbEqual(t, "latest valid", latest.ClientMsgID, msgID)
+	for _, reverse := range []bool{false, true} {
+		list, err := d.GetMessageList(ctx, id, 9, 0, 0, "", reverse)
+		one("list", list, err)
+		list, err = d.GetLatestActiveMessage(ctx, id, reverse)
+		one("latest active", list, err)
+	}
+	list, err := d.GetMessageList(ctx, id, 9, 9, 9, "z", false)
+	one("page", list, err)
+	list, err = d.GetMessagesByClientMsgIDs(ctx, id, []string{msgID})
+	one("by IDs", list, err)
+	list, err = d.GetMessagesBySeqs(ctx, id, []int64{seq})
+	one("by seqs", list, err)
+	list, err = d.SearchAllMessageByContentType(ctx, id, 101)
+	one("by type", list, err)
+	list, err = d.SearchMessageByContentType(ctx, []int{101}, nil, id, 0, 99, 0, 9)
+	one("search by type", list, err)
+	list, err = d.SearchMessageByKeyword(ctx, []int{101}, nil, []string{"x"}, 0, id, 0, 99, 0, 9)
+	one("search by keyword", list, err)
+	list, err = d.SearchMessageByContentTypeAndKeyword(ctx, []int{101}, id, nil, []string{"x"}, 0, 0, 99)
+	one("search by both", list, err)
+	got, err := d.GetConversationNormalMsgSeq(ctx, id)
+	maxSeq("max seq", got, err)
+	got, err = d.CheckConversationNormalMsgSeq(ctx, id)
+	maxSeq("checked max seq", got, err)
+	got, err = d.GetConversationPeerNormalMsgSeq(ctx, id)
+	maxSeq("peer max seq", got, err)
+}
+
+func TestLocalDBMessage_ConversationIDCannotRunSQL(t *testing.T) {
+	ctx := context.Background()
+	for _, id := range []string{
+		`sg_x" (a); DELETE FROM local_friends; --`,
+		`sg_x"; DELETE FROM local_friends; --`,
+		"sg_x` ON local_friends (name); DELETE FROM local_friends; --",
+		"sg_x`; DELETE FROM local_friends; --",
+		ldbConv + "; DELETE FROM local_friends; --",
+		ldbConv + `"; DELETE FROM local_friends; --`,
+		ldbConv + "`; DELETE FROM local_friends; --",
+		ldbConv + " WHERE 1=1; --",
+		ldbConv + " AS chat_log; --",
+		ldbConv + `" AS chat_log; --`,
+		ldbConv + `" --`,
+		ldbConv + " --",
+		ldbConv + `" SET status=4; --`,
+		ldbConv + " /*",
+		"sg_x.local_friends",
+		"main.chat_logs_" + ldbConv,
+	} {
 		t.Run(id, func(t *testing.T) {
 			d := ldbNew(t)
-			if err := d.BatchInsertMessageList(ctx, id, []*model_struct.LocalChatLog{{ClientMsgID: "m", Seq: 1}}); err == nil {
-				t.Fatal("message stored, the issue is fixed for this ID")
+			ldbNoErr(t, d.InsertFriend(ctx, &model_struct.LocalFriend{OwnerUserID: ldbUser, FriendUserID: "f"}))
+			ldbSeedMsgs(t, d, ldbConv, &model_struct.LocalChatLog{ClientMsgID: "other", Seq: 1, Status: 2})
+			before, err := d.GetExistTables(ctx)
+			ldbNoErr(t, err)
+			intact := func(tables ...string) {
+				t.Helper()
+				n, err := d.GetFriendListCount(ctx)
+				ldbNoErr(t, err)
+				ldbEqual(t, "friends left", n, int64(1))
+				ldbEqual(t, "other conversation", *ldbGetMsg(t, d, ldbConv, "other"), model_struct.LocalChatLog{ClientMsgID: "other", Seq: 1, Status: 2})
+				after, err := d.GetExistTables(ctx)
+				ldbNoErr(t, err)
+				ldbIDs(t, "tables", after, func(s string) string { return s }, append(slices.Clone(before), tables...)...)
+			}
+			// Without a table of its own a write must fail instead of reaching another table.
+			for name, write := range map[string]func() error{
+				"clear": func() error { return d.DeleteConversationAllMessages(ctx, id) },
+				"mark":  func() error { return d.MarkDeleteConversationAllMessages(ctx, id) },
+			} {
+				if err := write(); err == nil {
+					t.Errorf("%s succeeded without a table", name)
+				}
+			}
+			intact()
+			ldbSeedMsgs(t, d, id, &model_struct.LocalChatLog{ClientMsgID: "m", SendID: "a", Seq: 3, SendTime: 5, Status: 2, ContentType: 101, Content: "x"})
+			ldbUseConversation(t, d, id, "m", 3)
+			intact("chat_logs_" + id)
+			ldbNoErr(t, d.MarkDeleteConversationAllMessages(ctx, id))
+			ldbNoErr(t, d.DeleteConversationAllMessages(ctx, id))
+			intact("chat_logs_" + id)
+		})
+	}
+}
+
+// These IDs kept the query of the history running for ever, and with it every other call that needs the lock.
+func TestLocalDBMessage_ConversationIDCannotBlockQueries(t *testing.T) {
+	const endless = "(WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM r) SELECT count(*) FROM r)"
+	for _, id := range []string{ldbConv + " WHERE 1<" + endless + "; --", ldbConv + "; SELECT " + endless + "; --", ldbConv + "; --", ldbConv + "; ;"} {
+		t.Run(id, func(t *testing.T) {
+			d := ldbNew(t)
+			ldbSeedMsgs(t, d, ldbConv, &model_struct.LocalChatLog{ClientMsgID: "other"})
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			done := make(chan error, 1)
+			go func() {
+				list, err := d.GetMessageList(ctx, id, 10, 0, 0, "", false)
+				if err == nil && len(list) != 0 {
+					err = errors.New("messages of another conversation returned")
+				}
+				done <- err
+			}()
+			select {
+			case err := <-done:
+				ldbNoErr(t, err)
+			case <-time.After(20 * time.Second):
+				t.Fatal("the query does not end")
 			}
 		})
 	}
 }
 
-// KNOWN ISSUE, current behavior. The conversation ID reaches SQL unescaped, and the creator of a group can choose its ID.
-// Right behavior: an ID can never run SQL or touch the data of another conversation.
-func TestKnownIssue_LocalDBConversationIDCanRunSQL(t *testing.T) {
+// SQLite ignores the case of table names, and the server allows two groups whose IDs differ only in case.
+func TestLocalDBMessage_ConversationIDsThatDifferInCase(t *testing.T) {
 	ctx := context.Background()
-	seed := func(t *testing.T) *DataBase {
-		d := ldbNew(t)
-		ldbNoErr(t, d.InsertFriend(ctx, &model_struct.LocalFriend{OwnerUserID: ldbUser, FriendUserID: "f"}))
-		ldbSeedMsgs(t, d, ldbConv, &model_struct.LocalChatLog{ClientMsgID: "m"})
-		return d
+	dir := t.TempDir()
+	d := ldbOpen(t, dir, ldbUser)
+	msg := func() *model_struct.LocalChatLog {
+		return &model_struct.LocalChatLog{ClientMsgID: "m", SendID: "a", Seq: 3, SendTime: 5, Status: 2, ContentType: 101, Content: "x"}
 	}
-	friends := func(t *testing.T, d *DataBase) int64 {
-		n, err := d.GetFriendListCount(ctx)
-		ldbNoErr(t, err)
-		return n
+	ldbSeedMsgs(t, d, "sg_Team", &model_struct.LocalChatLog{ClientMsgID: "first", Seq: 7})
+	if err := d.DeleteConversationAllMessages(ctx, "sg_team"); err == nil {
+		t.Error("clearing a conversation without a table succeeded")
 	}
-	t.Run("storing a received message", func(t *testing.T) {
-		d := seed(t)
-		id := `sg_x" (a); DELETE FROM local_friends; --`
-		if err := d.BatchInsertMessageList(ctx, id, []*model_struct.LocalChatLog{{ClientMsgID: "m"}}); err == nil {
-			t.Fatal("expected a syntax error after the injected statement")
-		}
-		ldbEqual(t, "friends left", friends(t, d), int64(0))
-	})
-	t.Run("clearing a conversation", func(t *testing.T) {
-		d := seed(t)
-		ldbNoErr(t, d.DeleteConversationAllMessages(ctx, ldbConv+"; DELETE FROM local_friends; --"))
-		ldbEqual(t, "friends left", friends(t, d), int64(0))
-		msgs, err := d.GetMessageList(ctx, ldbConv, 10, 0, 0, "", false)
+	seq, err := d.CheckConversationNormalMsgSeq(ctx, "sg_team")
+	ldbNoErr(t, err)
+	ldbEqual(t, "max seq without a table", seq, int64(0))
+	for _, id := range []string{"sg_team", "sg_TEAM"} {
+		ldbSeedMsgs(t, d, id, msg())
+		ldbUseConversation(t, d, id, "m", 3)
+	}
+	ldbNoErr(t, d.Close(ctx))
+	d = ldbOpen(t, dir, ldbUser)
+	ldbNoErr(t, d.DeleteConversationAllMessages(ctx, "sg_team"))
+	for id, want := range map[string]int64{"sg_Team": 7, "sg_team": 0, "sg_TEAM": 3} {
+		seq, err := d.GetConversationNormalMsgSeq(ctx, id)
 		ldbNoErr(t, err)
-		ldbEqual(t, "messages left in the other conversation", len(msgs), 0)
-	})
+		ldbEqual(t, "max seq of "+id, seq, want)
+	}
+	ldbEqual(t, "name of the first table", d.tableChecker.HasTable("chat_logs_sg_Team"), true)
+}
+
+// ldbLegacyTable creates and fills a message table with the statements of the releases before conversation IDs were quoted.
+func ldbLegacyTable(t *testing.T, d *DataBase, id string, rows ...*model_struct.LocalChatLog) {
+	t.Helper()
+	table := "chat_logs_" + id
+	ldbNoErr(t, d.conn.Exec(fmt.Sprintf(`
+            CREATE TABLE "%s" (
+                client_msg_id CHAR(64),
+                server_msg_id CHAR(64),
+                send_id CHAR(64),
+                recv_id CHAR(64),
+                sender_platform_id INTEGER,
+                sender_nick_name VARCHAR(255),
+                sender_face_url VARCHAR(255),
+                session_type INTEGER,
+                msg_from INTEGER,
+                content_type INTEGER,
+                content VARCHAR(1000),
+                is_read NUMERIC,
+                status INTEGER,
+                seq INTEGER DEFAULT 0,
+                send_time INTEGER,
+                create_time INTEGER,
+                attached_info VARCHAR(1024),
+                ex VARCHAR(1024),
+                local_ex VARCHAR(1024),
+                is_react NUMERIC,
+                is_external_extensions NUMERIC,
+                msg_first_modify_time INTEGER,
+                PRIMARY KEY (client_msg_id)
+            );`, table)).Error)
+	ldbNoErr(t, d.conn.Exec(fmt.Sprintf("CREATE INDEX `%s` ON `%s` (seq)", "index_seq_"+id, table)).Error)
+	ldbNoErr(t, d.conn.Exec(fmt.Sprintf("CREATE INDEX `%s` ON `%s` (send_time)", "index_send_time_"+id, table)).Error)
+	if len(rows) > 0 {
+		ldbNoErr(t, d.conn.Table(table).Create(rows).Error)
+	}
+}
+
+func TestLocalDBMessage_ExistingDatabaseKeepsItsTables(t *testing.T) {
+	ctx := context.Background()
+	type object struct{ Type, Name, TblName string }
+	objects := func(d *DataBase) (out []object) {
+		ldbNoErr(t, d.conn.Raw("SELECT type, name, tbl_name FROM sqlite_master WHERE name LIKE '%chat_logs_s%' OR name LIKE 'index_se%_s%' ORDER BY name").Scan(&out).Error)
+		return out
+	}
+	ordinary := []string{"si_alice_self", "sg_100", "sn_admin_self", "n_100", "sg_a-b", "si_a@b_c", "si_\u7528\u6237_b", "sg_ABC", "g_7"}
+	dir := t.TempDir()
+	old := ldbOpen(t, dir, ldbUser)
+	for i, id := range ordinary {
+		ldbLegacyTable(t, old, id, &model_struct.LocalChatLog{ClientMsgID: "m", SendID: "a", Seq: int64(i + 1), SendTime: 5, Status: 2, ContentType: 101, Content: "x"})
+	}
+	ldbLegacyTable(t, old, "si_john.doe_self") // could be created but not written to
+	want := objects(old)
+	ldbNoErr(t, old.Close(ctx))
+
+	reopened := ldbOpen(t, dir, ldbUser)
+	for i, id := range ordinary {
+		ldbUseConversation(t, reopened, id, "m", int64(i+1))
+		ldbSeedMsgs(t, reopened, id, &model_struct.LocalChatLog{ClientMsgID: "new", Seq: 100})
+	}
+	ldbSeedMsgs(t, reopened, "si_john.doe_self", &model_struct.LocalChatLog{ClientMsgID: "m", Seq: 1})
+	if got := objects(reopened); !slices.Equal(got, want) {
+		t.Errorf("tables and indexes after use = %v, want %v", got, want)
+	}
+
+	fresh := ldbNew(t)
+	for _, id := range append(ordinary, "si_john.doe_self") {
+		ldbSeedMsgs(t, fresh, id, &model_struct.LocalChatLog{ClientMsgID: "m"})
+	}
+	if got := objects(fresh); !slices.Equal(got, want) {
+		t.Errorf("new tables and indexes = %v, want %v", got, want)
+	}
 }
 
 func TestLocalDBMessage_UpdateSkipsZeroValues(t *testing.T) {

@@ -19,11 +19,13 @@ package db
 
 import (
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"strings"
 
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 
 	"github.com/openimsdk/openim-sdk-core/v3/pkg/constant"
 	"github.com/openimsdk/openim-sdk-core/v3/pkg/db/model_struct"
@@ -34,13 +36,42 @@ import (
 	"github.com/openimsdk/tools/log"
 )
 
+// quoteIdentifier makes any string usable as the name of one table or index. Conversation IDs contain user and group
+// IDs, which other people can choose.
+func quoteIdentifier(name string) string {
+	return `"` + strings.ReplaceAll(name, `"`, `""`) + `"`
+}
+
+// chatLogNames returns the names of the message table of a conversation and its indexes. SQLite ignores the case of
+// names, so an ID that differs from an existing one only in case gets its own, encoded names.
+func (d *DataBase) chatLogNames(conversationID string) (table, seqIndex, sendTimeIndex string) {
+	table = utils.GetTableName(conversationID)
+	if d.tableChecker.HasOtherCase(table) {
+		id := hex.EncodeToString([]byte(conversationID))
+		return "chat_case_logs_" + id, "index_case_seq_" + id, "index_case_send_time_" + id
+	}
+	return table, "index_seq_" + conversationID, "index_send_time_" + conversationID
+}
+
+// chatLogTable starts a statement on the message table of a conversation. gorm's Table must not get the name: it splits
+// it at a dot and takes a name with a space or backtick as SQL. gorm quotes the table name in front of columns the same
+// way, for example in First or in conditions given as a struct, so use only plain column names. "chat_log" makes such a
+// statement fail for every conversation.
+func (d *DataBase) chatLogTable(ctx context.Context, conversationID string) *gorm.DB {
+	table, _, _ := d.chatLogNames(conversationID)
+	table = quoteIdentifier(table)
+	tx := d.conn.WithContext(ctx).Table("chat_log")
+	tx.Statement.TableExpr = &clause.Expr{SQL: table}
+	return tx.Clauses(clause.Insert{Table: clause.Table{Name: table, Raw: true}}) // the driver ignores TableExpr on insert
+}
+
 func (d *DataBase) initChatLog(ctx context.Context, conversationID string) error {
 	d.mRWMutex.Lock()
 	defer d.mRWMutex.Unlock()
-	tableName := utils.GetTableName(conversationID)
+	tableName, seqIndex, sendTimeIndex := d.chatLogNames(conversationID)
 	if !d.tableChecker.HasTable(tableName) {
 		createTableSQL := fmt.Sprintf(`
-            CREATE TABLE "%s" (
+            CREATE TABLE %s (
                 client_msg_id CHAR(64),
                 server_msg_id CHAR(64),
                 send_id CHAR(64),
@@ -64,18 +95,18 @@ func (d *DataBase) initChatLog(ctx context.Context, conversationID string) error
                 is_external_extensions NUMERIC,
                 msg_first_modify_time INTEGER,
                 PRIMARY KEY (client_msg_id)
-            );`, tableName)
+            );`, quoteIdentifier(tableName))
 
 		if result := d.conn.Exec(createTableSQL); result.Error != nil {
 			return errs.WrapMsg(result.Error, "Create table failed", "table", tableName)
 		}
-		result := d.conn.Exec(fmt.Sprintf("CREATE INDEX `%s` ON `%s` (seq)", "index_seq_"+conversationID, tableName))
+		result := d.conn.Exec(fmt.Sprintf("CREATE INDEX %s ON %s (seq)", quoteIdentifier(seqIndex), quoteIdentifier(tableName)))
 		if result.Error != nil {
-			return errs.WrapMsg(result.Error, "Create index_seq failed", "table", tableName, "index", "index_seq_"+conversationID)
+			return errs.WrapMsg(result.Error, "Create index_seq failed", "table", tableName, "index", seqIndex)
 		}
-		result = d.conn.Exec(fmt.Sprintf("CREATE INDEX `%s` ON `%s` (send_time)", "index_send_time_"+conversationID, tableName))
+		result = d.conn.Exec(fmt.Sprintf("CREATE INDEX %s ON %s (send_time)", quoteIdentifier(sendTimeIndex), quoteIdentifier(tableName)))
 		if result.Error != nil {
-			return errs.WrapMsg(result.Error, "Create index_send_time failed", "table", tableName, "index", "index_send_time_"+conversationID)
+			return errs.WrapMsg(result.Error, "Create index_send_time failed", "table", tableName, "index", sendTimeIndex)
 		}
 		d.tableChecker.UpdateTable(tableName)
 	}
@@ -89,7 +120,7 @@ func (d *DataBase) checkTable(ctx context.Context, tableName string) bool {
 func (d *DataBase) UpdateMessage(ctx context.Context, conversationID string, c *model_struct.LocalChatLog) error {
 	d.mRWMutex.Lock()
 	defer d.mRWMutex.Unlock()
-	t := d.conn.WithContext(ctx).Table(utils.GetTableName(conversationID)).Updates(c)
+	t := d.chatLogTable(ctx, conversationID).Updates(c)
 	if t.RowsAffected == 0 {
 		return errs.WrapMsg(errors.New("RowsAffected == 0"), "no update ")
 	}
@@ -99,7 +130,7 @@ func (d *DataBase) UpdateMessage(ctx context.Context, conversationID string, c *
 func (d *DataBase) UpdateMessageBySeq(ctx context.Context, conversationID string, c *model_struct.LocalChatLog) error {
 	d.mRWMutex.Lock()
 	defer d.mRWMutex.Unlock()
-	return errs.WrapMsg(d.conn.WithContext(ctx).Table(utils.GetTableName(conversationID)).Where("seq=?", c.Seq).Updates(c).Error, "UpdateMessage failed")
+	return errs.WrapMsg(d.chatLogTable(ctx, conversationID).Where("seq=?", c.Seq).Updates(c).Error, "UpdateMessage failed")
 }
 
 func (d *DataBase) BatchInsertMessageList(ctx context.Context, conversationID string, MessageList []*model_struct.LocalChatLog) error {
@@ -114,13 +145,13 @@ func (d *DataBase) BatchInsertMessageList(ctx context.Context, conversationID st
 	}
 	d.mRWMutex.Lock()
 	defer d.mRWMutex.Unlock()
-	return errs.WrapMsg(d.conn.WithContext(ctx).Table(utils.GetTableName(conversationID)).Create(MessageList).Error, "BatchInsertMessageList failed")
+	return errs.WrapMsg(d.chatLogTable(ctx, conversationID).Create(MessageList).Error, "BatchInsertMessageList failed")
 }
 
 func (d *DataBase) InsertMessage(ctx context.Context, conversationID string, Message *model_struct.LocalChatLog) error {
 	d.mRWMutex.Lock()
 	defer d.mRWMutex.Unlock()
-	return errs.WrapMsg(d.conn.WithContext(ctx).Table(utils.GetTableName(conversationID)).Create(Message).Error, "InsertMessage failed")
+	return errs.WrapMsg(d.chatLogTable(ctx, conversationID).Create(Message).Error, "InsertMessage failed")
 }
 func (d *DataBase) GetMessage(ctx context.Context, conversationID string, clientMsgID string) (*model_struct.LocalChatLog, error) {
 	err := d.initChatLog(ctx, conversationID)
@@ -131,7 +162,7 @@ func (d *DataBase) GetMessage(ctx context.Context, conversationID string, client
 	d.mRWMutex.RLock()
 	defer d.mRWMutex.RUnlock()
 	var c model_struct.LocalChatLog
-	return &c, errs.WrapMsg(d.conn.WithContext(ctx).Table(utils.GetTableName(conversationID)).Where("client_msg_id = ?",
+	return &c, errs.WrapMsg(d.chatLogTable(ctx, conversationID).Where("client_msg_id = ?",
 		clientMsgID).Take(&c).Error, "GetMessage failed")
 }
 
@@ -144,14 +175,14 @@ func (d *DataBase) GetMessageBySeq(ctx context.Context, conversationID string, s
 	d.mRWMutex.RLock()
 	defer d.mRWMutex.RUnlock()
 	var c model_struct.LocalChatLog
-	return &c, errs.WrapMsg(d.conn.WithContext(ctx).Table(utils.GetTableName(conversationID)).Where("seq = ?",
+	return &c, errs.WrapMsg(d.chatLogTable(ctx, conversationID).Where("seq = ?",
 		seq).Take(&c).Error, "GetMessage failed")
 }
 
 func (d *DataBase) UpdateMessageTimeAndStatus(ctx context.Context, conversationID, clientMsgID string, serverMsgID string, sendTime int64, status int32) error {
 	d.mRWMutex.Lock()
 	defer d.mRWMutex.Unlock()
-	return errs.WrapMsg(d.conn.WithContext(ctx).Table(utils.GetTableName(conversationID)).Model(model_struct.LocalChatLog{}).Where("client_msg_id=? And seq=?", clientMsgID, 0).
+	return errs.WrapMsg(d.chatLogTable(ctx, conversationID).Model(model_struct.LocalChatLog{}).Where("client_msg_id=? And seq=?", clientMsgID, 0).
 		Updates(model_struct.LocalChatLog{Status: status, SendTime: sendTime, ServerMsgID: serverMsgID}).Error, "UpdateMessageStatusBySourceID failed")
 }
 
@@ -173,14 +204,14 @@ func (d *DataBase) GetMessageList(ctx context.Context, conversationID string, co
 	if startTime > 0 {
 		condition = "send_time " + timeSymbol + " ? " +
 			"OR (send_time = ? AND (seq " + timeSymbol + " ? OR (seq = 0 AND client_msg_id != ?)))"
-		err = errs.WrapMsg(d.conn.WithContext(ctx).Table(utils.GetTableName(conversationID)).
+		err = errs.WrapMsg(d.chatLogTable(ctx, conversationID).
 			Where(condition, startTime, startTime, startSeq, startClientMsgID).
 			Order(timeOrder).Offset(0).Limit(count).Find(&result).Error, "GetMessageList failed")
 		if err != nil {
 			return nil, err
 		}
 	} else {
-		err = errs.WrapMsg(d.conn.WithContext(ctx).Table(utils.GetTableName(conversationID)).Order(timeOrder).
+		err = errs.WrapMsg(d.chatLogTable(ctx, conversationID).Order(timeOrder).
 			Offset(0).Limit(count).Find(&result).Error, "GetMessageList failed")
 		if err != nil {
 			return nil, err
@@ -192,32 +223,32 @@ func (d *DataBase) GetMessageList(ctx context.Context, conversationID string, co
 func (d *DataBase) DeleteConversationAllMessages(ctx context.Context, conversationID string) error {
 	d.mRWMutex.Lock()
 	defer d.mRWMutex.Unlock()
-	return errs.WrapMsg(d.conn.WithContext(ctx).Table(utils.GetTableName(conversationID)).Where("1 = 1").Delete(model_struct.LocalChatLog{}).Error, "DeleteConversationAllMessages failed")
+	return errs.WrapMsg(d.chatLogTable(ctx, conversationID).Where("1 = 1").Delete(model_struct.LocalChatLog{}).Error, "DeleteConversationAllMessages failed")
 }
 
 func (d *DataBase) MarkDeleteConversationAllMessages(ctx context.Context, conversationID string) error {
 	d.mRWMutex.Lock()
 	defer d.mRWMutex.Unlock()
-	return errs.WrapMsg(d.conn.WithContext(ctx).Table(utils.GetTableName(conversationID)).Where("1 = 1").Updates(model_struct.LocalChatLog{Status: constant.MsgStatusHasDeleted}).Error, "DeleteConversationAllMessages failed")
+	return errs.WrapMsg(d.chatLogTable(ctx, conversationID).Where("1 = 1").Updates(model_struct.LocalChatLog{Status: constant.MsgStatusHasDeleted}).Error, "DeleteConversationAllMessages failed")
 }
 
 func (d *DataBase) DeleteConversationMsgs(ctx context.Context, conversationID string, msgIDs []string) error {
 	d.mRWMutex.Lock()
 	defer d.mRWMutex.Unlock()
-	return errs.WrapMsg(d.conn.WithContext(ctx).Table(utils.GetTableName(conversationID)).Where("client_msg_id IN ?", msgIDs).Delete(model_struct.LocalChatLog{}).Error, "DeleteConversationMsgs failed")
+	return errs.WrapMsg(d.chatLogTable(ctx, conversationID).Where("client_msg_id IN ?", msgIDs).Delete(model_struct.LocalChatLog{}).Error, "DeleteConversationMsgs failed")
 }
 
 func (d *DataBase) DeleteConversationMsgsBySeqs(ctx context.Context, conversationID string, seqs []int64) error {
 	d.mRWMutex.Lock()
 	defer d.mRWMutex.Unlock()
-	return errs.WrapMsg(d.conn.WithContext(ctx).Table(utils.GetTableName(conversationID)).Where("seq IN ?", seqs).Delete(model_struct.LocalChatLog{}).Error, "DeleteConversationMsgs failed")
+	return errs.WrapMsg(d.chatLogTable(ctx, conversationID).Where("seq IN ?", seqs).Delete(model_struct.LocalChatLog{}).Error, "DeleteConversationMsgs failed")
 }
 
 func (d *DataBase) SearchMessageByContentType(ctx context.Context, contentType []int, senderUserIDList []string, conversationID string, startTime, endTime int64, offset, count int) (result []*model_struct.LocalChatLog, err error) {
 	d.mRWMutex.RLock()
 	defer d.mRWMutex.RUnlock()
 
-	query := d.conn.WithContext(ctx).Table(utils.GetTableName(conversationID)).
+	query := d.chatLogTable(ctx, conversationID).
 		Where("send_time BETWEEN ? AND ?", startTime, endTime).
 		Where("status <= ?", constant.MsgStatusSendFailed).
 		Where("content_type IN ?", contentType)
@@ -238,7 +269,7 @@ func (d *DataBase) SearchMessageByKeyword(ctx context.Context, contentType []int
 	d.mRWMutex.RLock()
 	defer d.mRWMutex.RUnlock()
 
-	query := d.conn.WithContext(ctx).Table(utils.GetTableName(conversationID)).
+	query := d.chatLogTable(ctx, conversationID).
 		Where("send_time BETWEEN ? AND ?", startTime, endTime).
 		Where("status <= ?", constant.MsgStatusSendFailed).
 		Where("content_type IN ?", contentType)
@@ -278,7 +309,7 @@ func (d *DataBase) SearchMessageByContentTypeAndKeyword(ctx context.Context, con
 	d.mRWMutex.RLock()
 	defer d.mRWMutex.RUnlock()
 
-	query := d.conn.WithContext(ctx).Table(utils.GetTableName(conversationID)).
+	query := d.chatLogTable(ctx, conversationID).
 		Where("send_time BETWEEN ? AND ?", startTime, endTime).
 		Where("status <= ?", constant.MsgStatusSendFailed).
 		Where("content_type IN ?", contentType)
@@ -314,7 +345,7 @@ func (d *DataBase) SearchMessageByContentTypeAndKeyword(ctx context.Context, con
 func (d *DataBase) UpdateMsgSenderFaceURLAndSenderNickname(ctx context.Context, conversationID, sendID, faceURL, nickname string) error {
 	d.mRWMutex.Lock()
 	defer d.mRWMutex.Unlock()
-	return errs.WrapMsg(d.conn.WithContext(ctx).Table(utils.GetTableName(conversationID)).Model(model_struct.LocalChatLog{}).Where(
+	return errs.WrapMsg(d.chatLogTable(ctx, conversationID).Model(model_struct.LocalChatLog{}).Where(
 		"send_id = ?", sendID).Updates(
 		map[string]any{"sender_face_url": faceURL, "sender_nick_name": nickname}).Error, utils.GetSelfFuncName()+" failed")
 }
@@ -323,7 +354,7 @@ func (d *DataBase) UpdateColumnsMessage(ctx context.Context, conversationID, Cli
 	d.mRWMutex.Lock()
 	defer d.mRWMutex.Unlock()
 	c := model_struct.LocalChatLog{ClientMsgID: ClientMsgID}
-	t := d.conn.WithContext(ctx).Table(utils.GetConversationTableName(conversationID)).Model(&c).Updates(args)
+	t := d.chatLogTable(ctx, conversationID).Model(&c).Updates(args)
 	if t.RowsAffected == 0 {
 		return errs.WrapMsg(errors.New("RowsAffected == 0"), "no update")
 	}
@@ -333,7 +364,7 @@ func (d *DataBase) SearchAllMessageByContentType(ctx context.Context, conversati
 	d.mRWMutex.RLock()
 	defer d.mRWMutex.RUnlock()
 
-	query := d.conn.WithContext(ctx).Table(utils.GetTableName(conversationID)).
+	query := d.chatLogTable(ctx, conversationID).
 		Where("content_type = ?", contentType)
 
 	err = query.Find(&result).Error
@@ -342,14 +373,14 @@ func (d *DataBase) SearchAllMessageByContentType(ctx context.Context, conversati
 func (d *DataBase) GetUnreadMessage(ctx context.Context, conversationID string) (msgs []*model_struct.LocalChatLog, err error) {
 	d.mRWMutex.RLock()
 	defer d.mRWMutex.RUnlock()
-	err = errs.WrapMsg(d.conn.WithContext(ctx).Table(utils.GetConversationTableName(conversationID)).Debug().Where("send_id != ? AND is_read = ?", d.loginUserID, constant.NotRead).Find(&msgs).Error, "GetMessageList failed")
+	err = errs.WrapMsg(d.chatLogTable(ctx, conversationID).Debug().Where("send_id != ? AND is_read = ?", d.loginUserID, constant.NotRead).Find(&msgs).Error, "GetMessageList failed")
 	return msgs, err
 }
 
 func (d *DataBase) MarkConversationMessageAsReadBySeqs(ctx context.Context, conversationID string, seqs []int64) (rowsAffected int64, err error) {
 	d.mRWMutex.Lock()
 	defer d.mRWMutex.Unlock()
-	t := d.conn.WithContext(ctx).Table(utils.GetConversationTableName(conversationID)).Where("seq in ? AND send_id != ?", seqs, d.loginUserID).Update("is_read", constant.HasRead)
+	t := d.chatLogTable(ctx, conversationID).Where("seq in ? AND send_id != ?", seqs, d.loginUserID).Update("is_read", constant.HasRead)
 	if t.RowsAffected == 0 {
 		return 0, errs.WrapMsg(errors.New("RowsAffected == 0"), "no update")
 	}
@@ -360,7 +391,7 @@ func (d *DataBase) MarkConversationMessageAsReadDB(ctx context.Context, conversa
 	d.mRWMutex.Lock()
 	defer d.mRWMutex.Unlock()
 	var msgs []*model_struct.LocalChatLog
-	if err := d.conn.WithContext(ctx).Table(utils.GetConversationTableName(conversationID)).Where("client_msg_id in ? AND send_id != ?", msgIDs, d.loginUserID).Find(&msgs).Error; err != nil {
+	if err := d.chatLogTable(ctx, conversationID).Where("client_msg_id in ? AND send_id != ?", msgIDs, d.loginUserID).Find(&msgs).Error; err != nil {
 		return 0, errs.WrapMsg(err, "MarkConversationMessageAsReadDB failed")
 	}
 	for _, msg := range msgs {
@@ -369,7 +400,7 @@ func (d *DataBase) MarkConversationMessageAsReadDB(ctx context.Context, conversa
 		attachedInfo.HasReadTime = utils.GetCurrentTimestampByMill()
 		msg.IsRead = true
 		msg.AttachedInfo = utils.StructToJsonString(attachedInfo)
-		if err := d.conn.WithContext(ctx).Table(utils.GetConversationTableName(conversationID)).Where("client_msg_id = ?", msg.ClientMsgID).Updates(msg).Error; err != nil {
+		if err := d.chatLogTable(ctx, conversationID).Where("client_msg_id = ?", msg.ClientMsgID).Updates(msg).Error; err != nil {
 			log.ZError(ctx, "MarkConversationMessageAsReadDB failed", err, "msg", msg)
 		} else {
 			rowsAffected++
@@ -381,7 +412,7 @@ func (d *DataBase) MarkConversationMessageAsReadDB(ctx context.Context, conversa
 func (d *DataBase) MarkConversationAllMessageAsRead(ctx context.Context, conversationID string) (rowsAffected int64, err error) {
 	d.mRWMutex.Lock()
 	defer d.mRWMutex.Unlock()
-	t := d.conn.WithContext(ctx).Table(utils.GetConversationTableName(conversationID)).Where("send_id != ? AND is_read == ?", d.loginUserID, false).Update("is_read", constant.HasRead)
+	t := d.chatLogTable(ctx, conversationID).Where("send_id != ? AND is_read == ?", d.loginUserID, false).Update("is_read", constant.HasRead)
 	if t.RowsAffected == 0 {
 		return 0, errs.WrapMsg(errors.New("RowsAffected == 0"), "no update")
 	}
@@ -396,14 +427,14 @@ func (d *DataBase) GetMessagesByClientMsgIDs(ctx context.Context, conversationID
 	}
 	d.mRWMutex.RLock()
 	defer d.mRWMutex.RUnlock()
-	err = errs.WrapMsg(d.conn.WithContext(ctx).Table(utils.GetConversationTableName(conversationID)).Where("client_msg_id IN ?", msgIDs).Order("send_time DESC").Find(&msgs).Error, "GetMessagesByClientMsgIDs error")
+	err = errs.WrapMsg(d.chatLogTable(ctx, conversationID).Where("client_msg_id IN ?", msgIDs).Order("send_time DESC").Find(&msgs).Error, "GetMessagesByClientMsgIDs error")
 	return msgs, err
 }
 
 func (d *DataBase) GetMessagesBySeqs(ctx context.Context, conversationID string, seqs []int64) (msgs []*model_struct.LocalChatLog, err error) {
 	d.mRWMutex.RLock()
 	defer d.mRWMutex.RUnlock()
-	err = errs.WrapMsg(d.conn.WithContext(ctx).Table(utils.GetConversationTableName(conversationID)).Where("seq IN ?", seqs).Order("send_time DESC").Find(&msgs).Error, "GetMessagesBySeqs error")
+	err = errs.WrapMsg(d.chatLogTable(ctx, conversationID).Where("seq IN ?", seqs).Order("send_time DESC").Find(&msgs).Error, "GetMessagesBySeqs error")
 	return msgs, err
 }
 
@@ -416,7 +447,7 @@ func (d *DataBase) GetConversationNormalMsgSeq(ctx context.Context, conversation
 	d.mRWMutex.RLock()
 	defer d.mRWMutex.RUnlock()
 	var seq int64
-	err = d.conn.WithContext(ctx).Table(utils.GetConversationTableName(conversationID)).Select("IFNULL(max(seq),0)").Find(&seq).Error
+	err = d.chatLogTable(ctx, conversationID).Select("IFNULL(max(seq),0)").Find(&seq).Error
 	return seq, errs.WrapMsg(err, "GetConversationNormalMsgSeq")
 }
 
@@ -424,8 +455,8 @@ func (d *DataBase) CheckConversationNormalMsgSeq(ctx context.Context, conversati
 	var seq int64
 	d.mRWMutex.RLock()
 	defer d.mRWMutex.RUnlock()
-	if d.tableChecker.HasTable(utils.GetConversationTableName(conversationID)) {
-		err := d.conn.WithContext(ctx).Table(utils.GetConversationTableName(conversationID)).Select("IFNULL(max(seq),0)").Find(&seq).Error
+	if tableName, _, _ := d.chatLogNames(conversationID); d.tableChecker.HasTable(tableName) {
+		err := d.chatLogTable(ctx, conversationID).Select("IFNULL(max(seq),0)").Find(&seq).Error
 		return seq, errs.Wrap(err)
 	}
 	return 0, nil
@@ -435,7 +466,7 @@ func (d *DataBase) GetConversationPeerNormalMsgSeq(ctx context.Context, conversa
 	d.mRWMutex.RLock()
 	defer d.mRWMutex.RUnlock()
 	var seq int64
-	err := d.conn.WithContext(ctx).Table(utils.GetConversationTableName(conversationID)).Select("IFNULL(max(seq),0)").Where("send_id != ?", d.loginUserID).Find(&seq).Error
+	err := d.chatLogTable(ctx, conversationID).Select("IFNULL(max(seq),0)").Where("send_id != ?", d.loginUserID).Find(&seq).Error
 	return seq, errs.WrapMsg(err, "GetConversationPeerNormalMsgSeq")
 }
 
@@ -464,7 +495,7 @@ func (d *DataBase) GetLatestActiveMessage(ctx context.Context, conversationID st
 	}
 
 	// only get status < 4(NotHasDeleted) Msg
-	err = errs.WrapMsg(d.conn.WithContext(ctx).Table(utils.GetTableName(conversationID)).Where("status < ?", constant.MsgStatusHasDeleted).Order(timeOrder).Offset(0).Limit(1).Find(&result).Error, "GetLatestActiveMessage failed")
+	err = errs.WrapMsg(d.chatLogTable(ctx, conversationID).Where("status < ?", constant.MsgStatusHasDeleted).Order(timeOrder).Offset(0).Limit(1).Find(&result).Error, "GetLatestActiveMessage failed")
 	if err != nil {
 		return nil, err
 	}
@@ -488,11 +519,10 @@ func (d *DataBase) GetLatestValidServerMessage(ctx context.Context, conversation
 
 	condition = "send_time " + timeSymbol + " ? AND seq != ?"
 
-	err := d.conn.WithContext(ctx).Table(utils.GetTableName(conversationID)).
+	err := d.chatLogTable(ctx, conversationID).
 		Where(condition, startTime, 0).
-		Order(timeOrder).
-		Limit(1).
-		First(&result).Error
+		Order(timeOrder + ",client_msg_id").
+		Take(&result).Error
 
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {

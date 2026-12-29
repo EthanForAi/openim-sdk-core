@@ -21,6 +21,7 @@ import (
 	"context"
 	"errors"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -38,12 +39,14 @@ import (
 
 type TableChecker struct {
 	tableCache map[string]bool
+	foldCache  map[string]bool // the same names in lower case
 	mu         sync.RWMutex
 }
 
 func NewTableChecker(tables []string) *TableChecker {
 	tc := &TableChecker{
 		tableCache: make(map[string]bool),
+		foldCache:  make(map[string]bool),
 	}
 	tc.InitTableCache(tables)
 	return tc
@@ -54,6 +57,7 @@ func (tc *TableChecker) InitTableCache(tables []string) {
 	defer tc.mu.Unlock()
 	for _, table := range tables {
 		tc.tableCache[table] = true
+		tc.foldCache[strings.ToLower(table)] = true
 	}
 }
 
@@ -66,6 +70,14 @@ func (tc *TableChecker) UpdateTable(tableName string) {
 	tc.mu.Lock()
 	defer tc.mu.Unlock()
 	tc.tableCache[tableName] = true
+	tc.foldCache[strings.ToLower(tableName)] = true
+}
+
+// HasOtherCase reports whether the table is missing while one exists whose name differs only in case.
+func (tc *TableChecker) HasOtherCase(tableName string) bool {
+	tc.mu.RLock()
+	defer tc.mu.RUnlock()
+	return !tc.tableCache[tableName] && tc.foldCache[strings.ToLower(tableName)]
 }
 
 type DataBase struct {
