@@ -90,6 +90,8 @@ func TestUploadFile_UnusableLocalRecordStartsOver(t *testing.T) {
 		"expires within the hour": {UploadID: "old", UploadInfo: info, ExpireTime: time.Now().Add(59 * time.Minute).UnixMilli()},
 		"no upload ID":            {UploadInfo: info, ExpireTime: later},
 		"invalid bitmap":          {UploadID: "old", UploadInfo: "%%%", ExpireTime: later},
+		"empty bitmap":            {UploadID: "old", ExpireTime: later},
+		"bitmap cut off":          {UploadID: "old", UploadInfo: base64.StdEncoding.EncodeToString(full.Serialize()[:7]), ExpireTime: later},
 	} {
 		t.Run(name, func(t *testing.T) {
 			s := ufNewStore(t, ufLimit())
@@ -106,40 +108,49 @@ func TestUploadFile_UnusableLocalRecordStartsOver(t *testing.T) {
 	}
 }
 
-// KNOWN ISSUE, current behavior. A stored bitmap that is shorter than the number of parts panics inside UploadFile.
-// Right behavior: the damaged record is dropped and the upload starts over, as for an undecodable bitmap.
-func TestKnownIssue_UploadFilePanicsOnTruncatedLocalBitmap(t *testing.T) {
-	s := ufNewStore(t, ufLimit())
-	f, database, ctx := ufClient(t, s)
-	data := ufContent(3 * ufPart)
-	ufMust(t, database.InsertUpload(ctx, &model_struct.LocalUpload{PartHash: ufHash(f, data), UploadID: "old", ExpireTime: time.Now().Add(5 * time.Hour).UnixMilli()}))
-	path := ufFile(t, data)
-	defer func() {
-		if recover() == nil {
-			t.Fatal("no panic, the issue is fixed")
-		}
-	}()
-	_, _ = f.UploadFile(ctx, &UploadFileReq{Filepath: path, Name: "a"}, nil)
+// The server no longer knows the stored upload ID, for example because the storage removed old uploads.
+func TestUploadFile_RejectedUploadIDStartsOver(t *testing.T) {
+	for name, stored := range map[string]int{"while signing": 0, "while completing": 3} {
+		t.Run(name, func(t *testing.T) {
+			s := ufNewStore(t, ufLimit())
+			s.rejectID = "gone"
+			f, database, ctx := ufClient(t, s)
+			data := ufContent(3 * ufPart)
+			bitmap := NewBitmap(3)
+			for i := 0; i < stored; i++ {
+				bitmap.Set(i)
+			}
+			ufMust(t, database.InsertUpload(ctx, &model_struct.LocalUpload{PartHash: ufHash(f, data), UploadID: "gone",
+				UploadInfo: base64.StdEncoding.EncodeToString(bitmap.Serialize()), ExpireTime: time.Now().Add(24 * time.Hour).UnixMilli()}))
+			resp, err := f.UploadFile(ctx, &UploadFileReq{Filepath: ufFile(t, data), Name: "/a"}, nil)
+			ufMust(t, err)
+			if len(s.initiated) != 1 || !bytes.Equal(s.stored(), data) || resp.URL != "https://example.com/"+s.completed[0].Name {
+				t.Errorf("initiated %d, response %+v", len(s.initiated), resp)
+			}
+			if _, err := database.GetUpload(ctx, ufHash(f, data)); err == nil {
+				t.Error("the record of the finished upload is still there")
+			}
+		})
+	}
 }
 
-// KNOWN ISSUE, current behavior. When the server no longer knows the stored upload ID, the local record is kept, so every
-// retry fails the same way until the record expires. Right behavior: drop the record and start a new upload.
-func TestKnownIssue_UploadFileKeepsRetryingRejectedUploadID(t *testing.T) {
+// A new upload that is rejected as well ends with the error, and the next call does not use its record.
+func TestUploadFile_RejectedNewUploadIsNotRepeatedForever(t *testing.T) {
 	s := ufNewStore(t, ufLimit())
-	s.rejectID = "gone"
+	s.rejectID = "id-1"
 	f, database, ctx := ufClient(t, s)
 	data := ufContent(3 * ufPart)
-	ufMust(t, database.InsertUpload(ctx, &model_struct.LocalUpload{PartHash: ufHash(f, data), UploadID: "gone",
+	ufMust(t, database.InsertUpload(ctx, &model_struct.LocalUpload{PartHash: ufHash(f, data), UploadID: "id-1",
 		UploadInfo: base64.StdEncoding.EncodeToString(NewBitmap(3).Serialize()), ExpireTime: time.Now().Add(24 * time.Hour).UnixMilli()}))
-	path := ufFile(t, data)
-	for i := 0; i < 3; i++ {
-		_, err := f.UploadFile(ctx, &UploadFileReq{Filepath: path, Name: "a"}, nil)
-		if err == nil || !strings.Contains(err.Error(), "NoSuchUpload") {
-			t.Fatalf("attempt %d: %v", i, err)
-		}
+	_, err := f.UploadFile(ctx, &UploadFileReq{Filepath: ufFile(t, data), Name: "a"}, nil)
+	if err == nil || !strings.Contains(err.Error(), "NoSuchUpload") {
+		t.Fatalf("error = %v", err)
 	}
-	if len(s.initiated) != 0 {
-		t.Fatal("a new upload was started, the issue is fixed")
+	if len(s.initiated) != 1 {
+		t.Errorf("initiated %d times, want 1", len(s.initiated))
+	}
+	if _, err := database.GetUpload(ctx, ufHash(f, data)); err == nil {
+		t.Error("the rejected record is still there")
 	}
 }
 
@@ -259,19 +270,9 @@ func TestUploadFile_PutStatus(t *testing.T) {
 	for _, tc := range []struct {
 		status int
 		ok     bool
-	}{{200, true}, {201, true}, {204, true}, {400, false}, {403, false}, {404, false}, {500, false}, {503, false}} {
+	}{{200, true}, {201, true}, {204, true}, {304, false}, {307, false}, {308, false}, {400, false}, {403, false}, {404, false}, {500, false}, {503, false}} {
 		if err := ufPut(t, tc.status); (err == nil) != tc.ok {
 			t.Errorf("status %d: %v", tc.status, err)
-		}
-	}
-}
-
-// KNOWN ISSUE, current behavior. The check is StatusCode/200 != 1, so 3xx counts as success although nothing was stored.
-// Right behavior: only 2xx is success.
-func TestKnownIssue_UploadPutAcceptsRedirectAsSuccess(t *testing.T) {
-	for _, status := range []int{304, 307, 308} {
-		if err := ufPut(t, status); err != nil {
-			t.Errorf("status %d is rejected now, the issue is fixed: %v", status, err)
 		}
 	}
 }
@@ -337,18 +338,16 @@ func TestUploadFile_PartSignRequest(t *testing.T) {
 	}
 }
 
-// KNOWN ISSUE, current behavior. A multipart reply without "sign" leads to a nil pointer panic in an upload goroutine,
-// which would end the app. The current server always signs at least one part. Right behavior: request the signature.
-func TestKnownIssue_UploadPartSignPanicsWithoutInitialSign(t *testing.T) {
+// The current server always signs at least one part, but a reply without "sign" must not end the app.
+func TestUploadFile_PartSignIsRequestedWithoutInitialSign(t *testing.T) {
 	s := ufNewStore(t, ufLimit())
 	f, _, ctx := ufClient(t, s)
 	info := &UploadInfo{PartNum: 2, BatchSignNum: 2, f: f, Resp: &third.InitiateMultipartUploadResp{Upload: &third.UploadInfo{UploadID: "id"}}}
-	defer func() {
-		if recover() == nil {
-			t.Fatal("no panic, the issue is fixed")
-		}
-	}()
-	_, _, _ = info.GetPartSign(ctx, 1)
+	u, _, err := info.GetPartSign(ctx, 1)
+	ufMust(t, err)
+	if u == nil || fmt.Sprint(s.signed) != "[[1 2]]" {
+		t.Errorf("url %v, signed %v", u, s.signed)
+	}
 }
 
 func TestUploadFile_SmallAPIHelpers(t *testing.T) {

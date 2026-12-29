@@ -60,8 +60,8 @@ func (d *defaultFile) Close() error {
 	return d.file.Close()
 }
 
-func (d *defaultFile) StartSeek(whence int) error {
-	if _, err := d.file.Seek(io.SeekStart, whence); err != nil {
+func (d *defaultFile) StartSeek(offset int) error {
+	if _, err := d.file.Seek(int64(offset), io.SeekStart); err != nil {
 		return err
 	}
 	d.resetReaderBuffer()

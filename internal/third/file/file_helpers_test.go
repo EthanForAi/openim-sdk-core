@@ -81,18 +81,17 @@ func TestFileHelper_ReadersCountAndHash(t *testing.T) {
 	}
 }
 
-// KNOWN ISSUE, current behavior. An io.Reader may return data together with io.EOF; both wrappers ignore that data.
-// The readers used for uploads today do not do this. Right behavior: count and hash every n > 0 bytes.
-func TestKnownIssue_FileHelperReadersIgnoreDataReturnedWithEOF(t *testing.T) {
+// An io.Reader may return data together with io.EOF.
+func TestFileHelper_ReadersCountDataReturnedWithEOF(t *testing.T) {
 	h := NewMd5Reader(iotest.DataErrReader(bytes.NewReader([]byte("abc"))))
 	var last int64
 	out, err := io.ReadAll(NewProgressReader(h, func(n int64) { last = n }))
 	if err != nil || string(out) != "abc" {
 		t.Fatalf("read %q, error %v", out, err)
 	}
-	empty := md5.Sum(nil)
-	if h.Md5() != hex.EncodeToString(empty[:]) || last != 0 {
-		t.Fatalf("data is counted now, the issue is fixed: md5 %s, progress %d", h.Md5(), last)
+	sum := md5.Sum([]byte("abc"))
+	if h.Md5() != hex.EncodeToString(sum[:]) || last != 3 {
+		t.Fatalf("md5 %s, progress %d", h.Md5(), last)
 	}
 }
 
@@ -113,16 +112,16 @@ func TestFileHelper_OpenAndRewind(t *testing.T) {
 	}
 }
 
-// KNOWN ISSUE, current behavior. The arguments of Seek are swapped, so only StartSeek(0) is reliable. All callers pass 0.
-// Right behavior: StartSeek(n) continues reading at byte n.
-func TestKnownIssue_FileHelperStartSeekIgnoresOffset(t *testing.T) {
+func TestFileHelper_StartSeekContinuesAtTheOffset(t *testing.T) {
 	f, err := Open(&UploadFileReq{Filepath: ufFile(t, []byte("0123456789"))})
 	ufMust(t, err)
 	defer f.Close()
-	ufMust(t, f.StartSeek(2)) // 2 is taken as io.SeekEnd, so nothing is left to read
-	out, err := io.ReadAll(f)
-	if err != nil || len(out) != 0 {
-		t.Errorf("read %q after StartSeek(2), error %v; want %q once the issue is fixed", out, err, "23456789")
+	for _, offset := range []int{2, 1, 0, 10} {
+		ufMust(t, f.StartSeek(offset))
+		out, err := io.ReadAll(f)
+		if err != nil || string(out) != "0123456789"[offset:] {
+			t.Errorf("read %q after StartSeek(%d), error %v", out, offset, err)
+		}
 	}
 }
 

@@ -123,6 +123,12 @@ func (f *File) unlockHash(hash string) {
 	locker.locker.Unlock()
 }
 
+// isNoSuchUpload tells whether the storage does not know the upload ID (any more). The storage error code is part of
+// the message, both in API errors and in answers to a PUT.
+func isNoSuchUpload(err error) bool {
+	return err != nil && strings.Contains(err.Error(), "NoSuchUpload")
+}
+
 func (f *File) UploadFile(ctx context.Context, req *UploadFileReq, cb UploadFileCallback) (*UploadFileResp, error) {
 	if req.CancelID != "" {
 		var cancel context.CancelFunc
@@ -132,6 +138,15 @@ func (f *File) UploadFile(ctx context.Context, req *UploadFileReq, cb UploadFile
 	if cb == nil {
 		cb = emptyUploadCallback{}
 	}
+	resp, err := f.uploadFile(ctx, req, cb)
+	if isNoSuchUpload(err) {
+		log.ZWarn(ctx, "upload is unknown to the server, start over", err, "name", req.Name)
+		resp, err = f.uploadFile(ctx, req, cb)
+	}
+	return resp, err
+}
+
+func (f *File) uploadFile(ctx context.Context, req *UploadFileReq, cb UploadFileCallback) (_ *UploadFileResp, err error) {
 	if req.Name == "" {
 		return nil, errors.New("name is empty")
 	}
@@ -180,6 +195,13 @@ func (f *File) UploadFile(ctx context.Context, req *UploadFileReq, cb UploadFile
 	if err != nil {
 		return nil, err
 	}
+	defer func() {
+		if uploadInfo.DBInfo != nil && isNoSuchUpload(err) { // do not resume it again
+			if err := f.database.DeleteUpload(context.WithoutCancel(ctx), partMd5Val); err != nil {
+				log.ZError(ctx, "DeleteUpload", err, "partMd5Val", partMd5Val, "name", req.Name)
+			}
+		}
+	}()
 	if uploadInfo.Resp.Upload == nil {
 		cb.Complete(fileSize, uploadInfo.Resp.Url, 0)
 		return &UploadFileResp{
@@ -495,6 +517,9 @@ func (u *UploadInfo) GetPartSign(ctx context.Context, partNumber int32) (*url.UR
 	if err != nil {
 		return nil, nil, err
 	}
+	if u.Resp.Upload.Sign == nil {
+		u.Resp.Upload.Sign = &third.AuthSignParts{}
+	}
 	u.Resp.Upload.Sign.Url = authSignResp.Url
 	u.Resp.Upload.Sign.Query = authSignResp.Query
 	u.Resp.Upload.Sign.Header = authSignResp.Header
@@ -529,6 +554,10 @@ func (f *File) getLocalUploadInfo(ctx context.Context, req *third.InitiateMultip
 	bitmapBytes, err := base64.StdEncoding.DecodeString(dbUpload.UploadInfo)
 	if err != nil {
 		log.ZError(ctx, "decode upload info", err, "partHash", req.Hash)
+		return nil
+	}
+	if len(bitmapBytes) < len(NewBitmap(partNum).data)*8 {
+		log.ZWarn(ctx, "stored upload info is too short", nil, "partHash", req.Hash)
 		return nil
 	}
 	return &UploadInfo{
@@ -614,7 +643,7 @@ func (f *File) doPut(ctx context.Context, client *http.Client, url *url.URL, hea
 		return err
 	}
 	log.ZDebug(ctx, "do put resp body", "url", rawURL, "body", string(body))
-	if resp.StatusCode/200 != 1 {
+	if resp.StatusCode/100 != 2 {
 		return fmt.Errorf("PUT %s failed, status code %d, body %s", rawURL, resp.StatusCode, string(body))
 	}
 	return nil
