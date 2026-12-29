@@ -81,7 +81,7 @@ func (g *Group) initSyncer() {
 		}),
 		syncer.WithDelete[*model_struct.LocalGroup, group.GetJoinedGroupListResp, string](func(ctx context.Context, value *model_struct.LocalGroup) error {
 			g.groupInfoCache.Delete(value.GroupID)
-			if err := g.db.DeleteGroupAllMembers(ctx, value.GroupID); err != nil {
+			if err := g.deleteLocalGroupMembers(ctx, value.GroupID); err != nil {
 				return err
 			}
 			if err := g.db.DeleteVersionSync(ctx, g.groupAndMemberVersionTableName(), value.GroupID); err != nil {
@@ -120,7 +120,7 @@ func (g *Group) initSyncer() {
 				log.ZInfo(ctx, "groupSyncer trigger update", "groupID",
 					server.GroupID, "data", server, "isDismissed", server.Status == constant.GroupStatusDismissed)
 				if server.Status == constant.GroupStatusDismissed {
-					if err := g.db.DeleteGroupAllMembers(ctx, server.GroupID); err != nil {
+					if err := g.deleteLocalGroupMembers(ctx, server.GroupID); err != nil {
 						log.ZError(ctx, "delete group all members failed", err)
 					}
 					g.listener().OnGroupDismissed(utils.StructToJsonString(server))
@@ -163,9 +163,11 @@ func (g *Group) initSyncer() {
 	)
 	g.groupMemberSyncer = syncer.New2[*model_struct.LocalGroupMember, group.GetGroupMemberListResp, [2]string](
 		syncer.WithInsert[*model_struct.LocalGroupMember, group.GetGroupMemberListResp, [2]string](func(ctx context.Context, value *model_struct.LocalGroupMember) error {
+			g.groupMemberCache.Delete(g.buildGroupMemberKey(value.GroupID, value.UserID))
 			return g.db.InsertGroupMember(ctx, value)
 		}),
 		syncer.WithDelete[*model_struct.LocalGroupMember, group.GetGroupMemberListResp, [2]string](func(ctx context.Context, value *model_struct.LocalGroupMember) error {
+			g.groupMemberCache.Delete(g.buildGroupMemberKey(value.GroupID, value.UserID))
 			return g.db.DeleteGroupMember(ctx, value.GroupID, value.UserID)
 		}),
 		syncer.WithUpdate[*model_struct.LocalGroupMember, group.GetGroupMemberListResp, [2]string](func(ctx context.Context, server, local *model_struct.LocalGroupMember) error {
@@ -213,7 +215,7 @@ func (g *Group) initSyncer() {
 			return g.db.BatchInsertGroupMember(ctx, values)
 		}),
 		syncer.WithDeleteAll[*model_struct.LocalGroupMember, group.GetGroupMemberListResp, [2]string](func(ctx context.Context, groupID string) error {
-			return g.db.DeleteGroupAllMembers(ctx, groupID)
+			return g.deleteLocalGroupMembers(ctx, groupID)
 		}),
 		syncer.WithBatchPageReq[*model_struct.LocalGroupMember, group.GetGroupMemberListResp, [2]string](func(entityID string) page.PageReq {
 			return &group.GetGroupMemberListReq{GroupID: entityID, Pagination: &sdkws.RequestPagination{ShowNumber: 100}}

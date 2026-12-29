@@ -226,22 +226,24 @@ func TestNotification_GroupDismissed(t *testing.T) {
 	f.equal("status in the callback", f.lastEvent("GroupDismissed")["status"], any(float64(constant.GroupStatusDismissed)))
 }
 
-// KNOWN ISSUE, current behavior. Dismissing a group without removing its members raises only the member
-// version on the server (groupDatabase.DismissGroup), and the member sync skips dismissed groups. So the
-// joined group sync finds nothing and the local group stays "normal" with all members until the next full
-// sync, although the notification holds the new status. The local group should become dismissed.
-func TestKnownIssue_DismissedGroupStaysNormalLocally(t *testing.T) {
+// Dismissing a group without removing its members raises only the member version on the server
+// (groupDatabase.DismissGroup), and the member sync skips dismissed groups. So only the notification
+// tells the new status.
+func TestNotification_GroupDismissedMarksTheLocalGroup(t *testing.T) {
 	f := newGrpFixture(t)
 	f.seedTeam()
 	f.memberResp(nil) // dismissed groups are left out
 	dismissed := grpInfo("g1", func(g *sdkws.GroupInfo) { g.Status = constant.GroupStatusDismissed })
 	f.must(f.notify(constant.GroupDismissedNotification, &sdkws.GroupDismissedTips{Group: dismissed}))
 	f.equal("callbacks", f.events(), []string{"GroupDismissed g1"})
-	f.must(f.g.SyncAllJoinedGroupsAndMembersWithLock(f.ctx)) // reconnecting does not help
 	groups, err := f.g.GetJoinedGroupList(f.ctx)
 	f.must(err)
-	f.equal("local status", groups[0].Status, int32(0))
-	f.equal("local members", len(f.storedMembers("g1")), 4)
+	f.equal("local group", []any{groups[0].GroupID, groups[0].GroupName, groups[0].Status}, []any{"g1", "name-g1", int32(constant.GroupStatusDismissed)})
+	f.equal("local members", len(f.storedMembers("g1")), 0)
+
+	// A notification about a group that is not here changes nothing.
+	f.must(f.notify(constant.GroupDismissedNotification, &sdkws.GroupDismissedTips{Group: grpInfo("unknown")}))
+	f.equal("groups", f.storedGroups(), map[string]string{"g1": "name-g1"})
 }
 
 func TestNotification_GroupApplications(t *testing.T) {
@@ -329,14 +331,12 @@ func TestKnownIssue_IncompleteNotificationPanics(t *testing.T) {
 	}
 }
 
-// KNOWN ISSUE, current behavior. Duplicates are found by uuid only. A server that does not send a uuid
-// makes all applications look the same, so the second one within ten seconds is dropped without a callback.
-// An empty uuid should not be used for the comparison.
-func TestKnownIssue_ApplicationsWithoutUuidAreDropped(t *testing.T) {
+// Duplicates are found by uuid; a server that does not send one makes all applications look the same.
+func TestNotification_ApplicationsWithoutUuidAreAllReported(t *testing.T) {
 	f := newGrpFixture(t)
 	for _, user := range []string{"carol", "dave"} {
 		f.must(f.notify(constant.JoinGroupApplicationNotification, &sdkws.JoinGroupApplicationTips{Group: grpInfo("g1"),
 			Request: &sdkws.GroupRequest{UserInfo: &sdkws.PublicUserInfo{UserID: user}}}))
 	}
-	f.equal("callbacks", f.events(), []string{"GroupApplicationAdded g1/carol"})
+	f.equal("callbacks", f.events(), []string{"GroupApplicationAdded g1/carol", "GroupApplicationAdded g1/dave"})
 }

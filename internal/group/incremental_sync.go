@@ -4,6 +4,7 @@ import (
 	"context"
 	"sync"
 
+	"github.com/openimsdk/openim-sdk-core/v3/pkg/constant"
 	"github.com/openimsdk/openim-sdk-core/v3/pkg/db/model_struct"
 	"github.com/openimsdk/openim-sdk-core/v3/pkg/syncer"
 	constantpb "github.com/openimsdk/protocol/constant"
@@ -45,8 +46,12 @@ func (g *Group) IncrSyncJoinGroupMember(ctx context.Context, groupIDs ...string)
 	return g.IncrSyncGroupAndMember(ctx, groupIDs...)
 }
 
+// IncrSyncGroupAndMember syncs the info and the members of the given groups. An error of a single group does
+// not stop the others, the first one is returned at the end.
 func (g *Group) IncrSyncGroupAndMember(ctx context.Context, groupIDs ...string) error {
 	var wg sync.WaitGroup
+	var errOnce sync.Once
+	var firstErr error
 	if len(groupIDs) == 0 {
 		return nil
 	}
@@ -60,7 +65,7 @@ func (g *Group) IncrSyncGroupAndMember(ctx context.Context, groupIDs ...string) 
 	}
 	for {
 		if len(groupIDSet) == 0 {
-			return nil
+			return firstErr
 		}
 		for groupID := range groupIDSet {
 			if len(groups) == cap(groups) {
@@ -87,6 +92,7 @@ func (g *Group) IncrSyncGroupAndMember(ctx context.Context, groupIDs ...string) 
 			for _, req := range groups {
 				delete(groupIDSet, req.GroupID)
 			}
+			groups = groups[:0]
 			continue
 		}
 		groups = groups[:0]
@@ -94,13 +100,12 @@ func (g *Group) IncrSyncGroupAndMember(ctx context.Context, groupIDs ...string) 
 			tempResp := resp
 			tempGroupID := groupID
 			wg.Add(1)
-			go func() error {
+			go func() {
 				defer wg.Done()
 				if err := g.syncGroupAndMember(ctx, tempGroupID, tempResp); err != nil {
 					log.ZError(ctx, "sync Group And Member error", errs.Wrap(err))
-					return errs.Wrap(err)
+					errOnce.Do(func() { firstErr = errs.Wrap(err) })
 				}
-				return nil
 			}()
 			delete(groupIDSet, tempGroupID)
 		}
@@ -303,6 +308,44 @@ func (g *Group) onlineSyncGroupAndMember(ctx context.Context, groupID string, de
 	return groupMemberSyncer.CheckVersionSync()
 }
 
+// deleteLeftGroupMembers removes the members of the groups that are in the stored ID list but no longer in
+// joinedIDs. A full sync replaces only the group table.
+func (g *Group) deleteLeftGroupMembers(ctx context.Context, joinedIDs []string) error {
+	lvs, err := g.db.GetVersionSync(ctx, g.groupTableName(), g.loginUserID)
+	if err != nil {
+		if errs.ErrRecordNotFound.Is(err) {
+			return nil
+		}
+		return err
+	}
+	for _, groupID := range datautil.SliceSub(lvs.UIDList, joinedIDs) {
+		if err := g.deleteLocalGroupMembers(ctx, groupID); err != nil {
+			return err
+		}
+		if err := g.db.DeleteVersionSync(ctx, g.groupAndMemberVersionTableName(), groupID); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// markLocalGroupDismissed stores the new status. Neither version tells about it when the server keeps the members.
+func (g *Group) markLocalGroupDismissed(ctx context.Context, groupID string) error {
+	groups, err := g.db.GetGroups(ctx, []string{groupID})
+	if err != nil {
+		return err
+	}
+	if len(groups) == 0 || groups[0].Status == constant.GroupStatusDismissed {
+		return nil
+	}
+	groups[0].Status = constant.GroupStatusDismissed
+	if err := g.db.UpdateGroup(ctx, groups[0]); err != nil {
+		return err
+	}
+	g.groupInfoCache.Store(groupID, groups[0])
+	return g.deleteLocalGroupMembers(ctx, groupID)
+}
+
 func (g *Group) IncrSyncJoinGroup(ctx context.Context) error {
 	_, err := g.IncrSyncJoinGroupAndGetIDs(ctx)
 	return err
@@ -353,6 +396,9 @@ func (g *Group) IncrSyncJoinGroupAndGetIDs(ctx context.Context) ([]string, error
 				UserID: g.loginUserID,
 			})
 			if err != nil {
+				return nil, err
+			}
+			if err := g.deleteLeftGroupMembers(ctx, resp.GroupIDs); err != nil {
 				return nil, err
 			}
 			return resp.GroupIDs, nil

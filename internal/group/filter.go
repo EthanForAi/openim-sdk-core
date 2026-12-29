@@ -31,7 +31,11 @@ func NewNotificationFilter(size int, timeout time.Duration) *NotificationFilter 
 // ShouldExecute returns true if the UUID has not been processed
 // within the timeout period. It also records the current time for this UUID.
 // If the UUID was processed less than timeout ago, it returns false.
+// Without a UUID nothing can be compared, so an empty one always returns true.
 func (f *NotificationFilter) ShouldExecute(uuid string) bool {
+	if uuid == "" {
+		return true
+	}
 	f.lock.Lock()
 	defer f.lock.Unlock()
 

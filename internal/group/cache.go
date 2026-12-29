@@ -13,6 +13,17 @@ func (g *Group) buildGroupMemberKey(groupID string, userID string) string {
 	return groupID + ":" + userID
 }
 
+// deleteLocalGroupMembers removes all members of a group from the database and the cache.
+func (g *Group) deleteLocalGroupMembers(ctx context.Context, groupID string) error {
+	if err := g.db.DeleteGroupAllMembers(ctx, groupID); err != nil {
+		return err
+	}
+	g.groupMemberCache.DeleteCon(func(_ string, member *model_struct.LocalGroupMember) bool {
+		return member.GroupID == groupID
+	})
+	return nil
+}
+
 func (g *Group) GetGroupMembersInfoFunc(ctx context.Context, groupID string, userIDs []string,
 	fetchFunc func(ctx context.Context, missingKeys []string) ([]*model_struct.LocalGroupMember, error),
 ) (map[string]*model_struct.LocalGroupMember, error) {
@@ -26,7 +37,7 @@ func (g *Group) GetGroupMembersInfoFunc(ctx context.Context, groupID string, use
 		if member, ok := g.groupMemberCache.Load(key); ok {
 			res[userID] = member
 		} else {
-			missingKeys = append(missingKeys, userIDs...)
+			missingKeys = append(missingKeys, userID)
 		}
 	}
 
