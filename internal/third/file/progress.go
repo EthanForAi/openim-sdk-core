@@ -36,7 +36,7 @@ type Reader struct {
 
 func (r *Reader) Read(p []byte) (n int, err error) {
 	n, err = r.r.Read(p)
-	if err == nil && n > 0 {
+	if n > 0 {
 		r.read += int64(n)
 		r.fn(r.read)
 	}

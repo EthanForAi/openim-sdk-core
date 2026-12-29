@@ -9,8 +9,10 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -927,6 +929,42 @@ func TestSendQueue_FullQueueIsAnError(t *testing.T) {
 	}
 	wg.Wait()
 	cmsgEq(t, "rows", len(e.messages(cmsgSingle)), 0)
+}
+
+// Every message needs an answer, also the ones that still wait when the user logs out.
+func TestSendQueue_LogoutAnswersTheWaitingMessages(t *testing.T) {
+	t.Parallel()
+	e := newCmsgEnv(t)
+	started, gate := make(chan struct{}, 1000), make(chan struct{})
+	var ran atomic.Int32
+	ctx, cancel := context.WithCancel(e.sendCtx(cmsgNewCallback()))
+	task := func() *sendTask {
+		return &sendTask{ctx: ctx, msg: e.text("x"), exec: func(context.Context) (*sdk_struct.MsgStruct, error) {
+			started <- struct{}{}
+			<-gate
+			ran.Add(1)
+			return nil, errors.New("logged out")
+		}}
+	}
+	sender := e.c.getSender()
+	total := max(runtime.NumCPU(), 4) + 5 // more than there are workers
+	for range total {
+		e.must(sender.submit(task()))
+	}
+	<-started
+	cancel() // the logout does this first
+	e.c.StopSending()
+	e.c.StopSending() // a second logout
+	close(gate)
+	sender.wg.Wait()
+	cmsgEq(t, "answered", int(ran.Load()), total)
+	if err := sender.submit(task()); !sdkerrs.ErrLoginOut.Is(err) {
+		t.Errorf("error after the logout = %v", err)
+	}
+	e = newCmsgEnv(t)
+	e.c.StopSending() // nothing was sent in this session
+	_, err := e.c.SendMessage(e.sendCtx(cmsgNewCallback()), e.text("x"), cmsgPeer, "", nil, false)
+	cmsgEq(t, "first message after the logout", sdkerrs.ErrLoginOut.Is(err), true)
 }
 
 func TestSendQueue_LanesAndOrdering(t *testing.T) {

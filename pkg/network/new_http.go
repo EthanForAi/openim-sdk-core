@@ -66,6 +66,9 @@ func (c *HttpCli) SetTimeOut(timeout time.Duration) *HttpCli {
 }
 
 func (c *HttpCli) SetHeader(key, value string) *HttpCli {
+	if c.Error != nil {
+		return c
+	}
 	c.httpRequest.Header.Set(key, value)
 	return c
 }

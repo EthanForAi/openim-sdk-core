@@ -377,27 +377,25 @@ func TestFullSync_FallsBackToSingleInserts(t *testing.T) {
 	})
 }
 
-func TestFullSync_DeleteAllErrorStopsBeforeAnyRequest(t *testing.T) {
+// The rows are requested first, so that a failed request leaves the local rows alone.
+func TestFullSync_DeleteAllErrorStopsBeforeAnyInsert(t *testing.T) {
 	f := newFullSyncFixture(t, 2, -1)
 	f.table.failOn = "deleteAll"
 	if err := f.syncer(3, 100).FullSync(f.ctx, "me"); err == nil {
 		t.Fatal("the error was lost")
 	}
-	wantEqual(t, "requests", f.requests.Load(), int32(0))
+	wantEqual(t, "batches", f.batches, []int(nil))
 	wantEqual(t, "rows", f.table.rows, map[string]string{"old": "local"})
 }
 
-// KNOWN ISSUE, current behavior. FullSync clears the table before it asks the server, so a failed
-// request leaves the user with no data, or with only the first pages, until a later sync works.
-// The old rows should stay until the new ones have arrived.
-func TestKnownIssue_FailedFullSyncLosesLocalRows(t *testing.T) {
+// The old rows stay until all new ones have arrived.
+func TestFullSync_FailedRequestKeepsLocalRows(t *testing.T) {
 	tests := []struct {
 		name     string
 		failPage int
-		left     int
 	}{
-		{"first page fails", 1, 0},
-		{"second page fails", 2, 3},
+		{"first page fails", 1},
+		{"second page fails", 2},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -405,10 +403,17 @@ func TestKnownIssue_FailedFullSyncLosesLocalRows(t *testing.T) {
 			if err := f.syncer(3, 100).FullSync(f.ctx, "me"); err == nil {
 				t.Fatal("the error was lost")
 			}
-			wantEqual(t, "rows left", len(f.table.rows), tt.left)
-			if _, ok := f.table.rows["old"]; ok {
-				t.Fatal("the old row survived: update this test")
-			}
+			wantEqual(t, "rows", f.table.rows, map[string]string{"old": "local"})
+			wantEqual(t, "calls", f.table.log, []string(nil))
 		})
 	}
+}
+
+// Lists read page by page repeat an entry when something is added in between.
+func TestSync_RepeatedServerEntriesAreHandledOnce(t *testing.T) {
+	table := &syncTable{rows: map[string]string{"b": "y"}}
+	if err := table.syncer().Sync(context.Background(), rowsOf("a=x", "b=z", "a=x", "b=z"), rowsOf("b=y"), nil, false, true); err != nil {
+		t.Fatal(err)
+	}
+	wantEqual(t, "calls", table.log, []string{"insert a", "update b y->z"})
 }

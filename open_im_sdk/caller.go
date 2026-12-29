@@ -132,6 +132,14 @@ func call_(operationID string, fn any, args ...any) (res any, err error) {
 	ins = append(ins, reflect.ValueOf(ctx))
 	for i := 0; i < len(args); i++ {
 		inFnField := fnt.In(i + 1)
+		if args[i] == nil { // for example no progress listener
+			switch inFnField.Kind() {
+			case reflect.Interface, reflect.Ptr, reflect.Slice, reflect.Map, reflect.Func:
+				ins = append(ins, reflect.Zero(inFnField))
+				continue
+			}
+			return nil, sdkerrs.ErrSdkInternal.WrapMsg("go code error: fn in args type is not match")
+		}
 		arg := reflect.TypeOf(args[i])
 		if arg.String() == inFnField.String() || inFnField.Kind() == reflect.Interface {
 			ins = append(ins, reflect.ValueOf(args[i]))
@@ -300,9 +308,9 @@ func syncCall(operationID string, fn any, args ...any) (res string) {
 			}
 		}
 		if isNumeric(arg.Kind()) && isNumeric(tag.Kind()) {
-			v := reflect.Zero(tag).Interface()
-			setNumeric(args[i], &v)
-			ins = append(ins, reflect.ValueOf(v))
+			v := reflect.New(tag)
+			setNumeric(args[i], v.Interface())
+			ins = append(ins, v.Elem())
 			continue
 		}
 		err = errors.New("err args type")
@@ -377,15 +385,16 @@ func messageCall_(callback open_im_sdk_callback.SendMsgCallBack, operationID str
 		callback.OnError(sdkerrs.ArgsError, sdkerrs.ErrArgs.WrapMsg("operationID is empty").Error())
 		return
 	}
-	if err := CheckResourceLoad(IMUserContext, ""); err != nil {
-		if code, ok := errs.Unwrap(err).(errs.CodeError); ok {
-			callback.OnError(int32(code.Code()), err.Error())
-		}
-		return
-	}
 	fnv := reflect.ValueOf(fn)
 	if fnv.Kind() != reflect.Func {
 		callback.OnError(sdkerrs.SdkInternalError, "go code error: fn is not function")
+		return
+	}
+	// An empty function name would skip the login check.
+	if err := CheckResourceLoad(IMUserContext, runtime.FuncForPC(fnv.Pointer()).Name()); err != nil {
+		if code, ok := errs.Unwrap(err).(errs.CodeError); ok {
+			callback.OnError(int32(code.Code()), err.Error())
+		}
 		return
 	}
 	fnt := fnv.Type()
@@ -424,9 +433,9 @@ func messageCall_(callback open_im_sdk_callback.SendMsgCallBack, operationID str
 			}
 		}
 		if isNumeric(arg.Kind()) && isNumeric(tag.Kind()) {
-			v := reflect.Zero(tag).Interface()
-			setNumeric(args[i], &v)
-			ins = append(ins, reflect.ValueOf(v))
+			v := reflect.New(tag)
+			setNumeric(args[i], v.Interface())
+			ins = append(ins, v.Elem())
 			continue
 		}
 		callback.OnError(sdkerrs.ArgsError, "go code error: fn in args type is not match")
@@ -470,5 +479,8 @@ func listenerCall(fn any, listener any) {
 		return
 	}
 	args := reflect.ValueOf(listener)
+	if listener == nil { // the setter restores the default
+		args = reflect.Zero(fnv.Type().In(0))
+	}
 	fnv.Call([]reflect.Value{args})
 }

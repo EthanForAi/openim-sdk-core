@@ -236,13 +236,8 @@ func TestHTTPClient_Builder(t *testing.T) {
 	}
 }
 
-// KNOWN ISSUE, current behavior. SetHeader does not check the error of a failed Get or Post and panics on a nil request, so
-// PostWithTimeOut cannot report an invalid URL. Nothing in the SDK calls it today. Right behavior: return the URL error.
-func TestKnownIssue_HTTPClientSetHeaderPanicsOnInvalidURL(t *testing.T) {
-	defer func() {
-		if recover() == nil {
-			t.Fatal("no panic, the issue is fixed")
-		}
-	}()
-	_, _ = PostWithTimeOut("http://[bad", nil, "t", time.Second)
+func TestHTTPClient_InvalidURLIsReported(t *testing.T) {
+	if _, err := PostWithTimeOut("http://[bad", nil, "t", time.Second); err == nil {
+		t.Fatal("the error was lost")
+	}
 }

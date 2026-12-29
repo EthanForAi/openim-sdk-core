@@ -226,15 +226,14 @@ func TestLogs_WorkBeforeLogin(t *testing.T) {
 	equal(t, "without resources", cb.wait(t).code, sdkerrs.SdkInternalError)
 }
 
-// KNOWN ISSUE, current behavior. UploadFile supports a missing progress listener (File.UploadFile replaces nil), but the
-// reflection in call_ panics on a nil argument, so the app gets an unknown error and no upload.
-// Right behavior: upload without reporting progress.
-func TestKnownIssue_UploadWithoutProgressListenerFails(t *testing.T) {
+func TestUploadFile_WorksWithoutAProgressListener(t *testing.T) {
 	useContext(t, Logged)
-	cb := newResult()
-	UploadFile(cb, "op", `{}`, nil)
-	got := cb.wait(t)
-	if got.code != sdkerrs.UnknownCode || !strings.Contains(got.text, "call panic") {
+	with, without := newResult(), newResult()
+	UploadFile(with, "op", `{}`, nopUploadProgress{})
+	UploadFile(without, "op", `{}`, nil)
+	got := without.wait(t)
+	equal(t, "result", got, with.wait(t)) // the request has no file, both must get as far as noticing that
+	if strings.Contains(got.text, "panic") {
 		t.Fatalf("result = %+v", got)
 	}
 }

@@ -266,15 +266,36 @@ func TestGroupMembers_FilterAndPages(t *testing.T) {
 	f.equal("unknown group", len(got), 0)
 }
 
-// KNOWN ISSUE, current behavior. The page is cut from the list of all members and filtered afterwards, so
-// the owner takes a place on the first page of admins. The app gets an empty page and stops although there
-// is an admin. The page should hold the first admin.
-func TestKnownIssue_AdminPageIsCutBeforeFiltering(t *testing.T) {
+func TestGroupMemberList_AdminPagesAreCutFromTheAdmins(t *testing.T) {
 	f := newGrpFixture(t)
 	f.seedTeam()
-	got, err := f.g.GetGroupMemberList(f.ctx, "g1", constant.GroupFilterAdmin, 0, 1)
-	f.must(err)
-	f.equal("first admin page", grpLocalIDs(got), []string{})
+	for _, tt := range []struct {
+		filter, offset, count int32
+		want                  []string
+	}{
+		{constant.GroupFilterAdmin, 0, 1, []string{"admin"}},
+		{constant.GroupFilterAdmin, 1, 1, []string{}},
+		{constant.GroupFilterOwner, 0, 1, []string{"owner"}},
+		{constant.GroupFilterOwnerAndAdmin, 0, 1, []string{"owner"}},
+		{constant.GroupFilterOwnerAndAdmin, 1, 5, []string{"admin"}},
+		{constant.GroupFilterOwnerAndAdmin, 0, 0, []string{}},
+	} {
+		got, err := f.g.GetGroupMemberList(f.ctx, "g1", tt.filter, tt.offset, tt.count)
+		f.must(err)
+		f.equal(fmt.Sprintf("filter %d, offset %d, count %d", tt.filter, tt.offset, tt.count), grpLocalIDs(got), tt.want)
+	}
+}
+
+func TestGroupMemberList_NegativeArgumentsAreRejected(t *testing.T) {
+	f := newGrpFixture(t)
+	f.seedTeam()
+	for filter := int32(constant.GroupFilterAll); filter <= constant.GroupFilterOwnerAndAdmin; filter++ {
+		for _, args := range [][2]int32{{-1, 5}, {0, -1}} {
+			if _, err := f.g.GetGroupMemberList(f.ctx, "g1", filter, args[0], args[1]); !sdkerrs.ErrArgs.Is(err) {
+				t.Errorf("filter %d, %v: err = %v, want ErrArgs", filter, args, err)
+			}
+		}
+	}
 }
 
 // KNOWN ISSUE, current behavior. The inner function's parameter hides the caller's exclusion list, so the
@@ -444,10 +465,39 @@ func TestGroupMembersInfo_CacheDatabaseServer(t *testing.T) {
 	}
 }
 
-// KNOWN ISSUE, current behavior. Only an update clears the member cache. A member who leaves, changes the
-// nickname and joins again keeps the old nickname in GetGroupMembersInfo until the app restarts. Insert,
-// delete and the full sync should clear it too.
-func TestKnownIssue_RejoinedMemberKeepsOldNickname(t *testing.T) {
+func TestGroupMembersInfo_LeavingClearsTheCache(t *testing.T) {
+	leave := map[string]func(*grpFixture){
+		"member left": func(f *grpFixture) {
+			f.memberResp(map[string]*group.GetIncrementalGroupMemberResp{"g1": {VersionID: "m1", Version: 2, Delete: []string{"bob"}}})
+			f.must(f.g.IncrSyncGroupAndMember(f.ctx, "g1"))
+		},
+		"full sync": func(f *grpFixture) {
+			f.allMembers(grpMember("g1", "owner", constant.GroupOwner))
+			f.memberResp(map[string]*group.GetIncrementalGroupMemberResp{"g1": {VersionID: "m2", Version: 1, Full: true}})
+			f.must(f.g.IncrSyncGroupAndMember(f.ctx, "g1"))
+		},
+		"group left": func(f *grpFixture) {
+			f.joinedResp(&group.GetIncrementalJoinGroupResp{VersionID: "j1", Version: 2, Delete: []string{"g1"}})
+			f.must(f.g.IncrSyncJoinGroup(f.ctx))
+		},
+	}
+	for name, run := range leave {
+		t.Run(name, func(t *testing.T) {
+			f := newGrpFixture(t)
+			f.seedTeam()
+			f.g.groupMemberCache.Store(f.g.buildGroupMemberKey("g2", "bob"), &model_struct.LocalGroupMember{GroupID: "g2", UserID: "bob"})
+			_, err := f.g.GetGroupMembersInfo(f.ctx, "g1", []string{"bob"})
+			f.must(err)
+			run(f)
+			_, cached := f.g.groupMemberCache.Load(f.g.buildGroupMemberKey("g1", "bob"))
+			f.equal("still cached", cached, false)
+			_, cached = f.g.groupMemberCache.Load(f.g.buildGroupMemberKey("g2", "bob"))
+			f.equal("other group still cached", cached, true)
+		})
+	}
+}
+
+func TestGroupMembersInfo_RejoinedMemberHasTheNewNickname(t *testing.T) {
 	f := newGrpFixture(t)
 	f.seedTeam()
 	_, err := f.g.GetGroupMembersInfo(f.ctx, "g1", []string{"bob"})
@@ -460,7 +510,7 @@ func TestKnownIssue_RejoinedMemberKeepsOldNickname(t *testing.T) {
 	f.equal("stored nickname", f.storedMembers("g1")["bob"], "Bobby")
 	got, err := f.g.GetGroupMembersInfo(f.ctx, "g1", []string{"bob"})
 	f.must(err)
-	f.equal("returned nickname", got["bob"].Nickname, "nick-bob")
+	f.equal("returned nickname", got["bob"].Nickname, "Bobby")
 }
 
 func TestGroupMembersInfoFunc_FetchesWhatIsNotCached(t *testing.T) {
@@ -488,10 +538,7 @@ func TestGroupMembersInfoFunc_FetchesWhatIsNotCached(t *testing.T) {
 	}
 }
 
-// KNOWN ISSUE, current behavior. For every missing user the whole list is added again, so n missing users
-// become n*n IDs and cached users are fetched too. Only the missing users should be fetched, once each.
-// The function has no caller at the moment.
-func TestKnownIssue_MembersInfoFuncRepeatsIDs(t *testing.T) {
+func TestGroupMembersInfoFunc_AsksOnlyForMissingUsers(t *testing.T) {
 	f := newGrpFixture(t)
 	f.g.groupMemberCache.Store(f.g.buildGroupMemberKey("g1", "cached"), &model_struct.LocalGroupMember{GroupID: "g1", UserID: "cached"})
 	var asked []string
@@ -500,7 +547,7 @@ func TestKnownIssue_MembersInfoFuncRepeatsIDs(t *testing.T) {
 		return nil, nil
 	})
 	f.must(err)
-	f.equal("asked for", asked, []string{"cached", "a", "b", "cached", "a", "b"})
+	f.equal("asked for", asked, []string{"a", "b"})
 }
 
 // grpBrokenMembers fails while the member version is read.
@@ -573,10 +620,7 @@ func TestNotificationFilter_ConcurrentUseRunsOnce(t *testing.T) {
 	}
 }
 
-// KNOWN ISSUE, current behavior. The number of owner and admins that is skipped is read with a limit of
-// 100. With more of them, the ones after the 100th are on the first page of ordinary members, look missing
-// in the filtered query, are fetched again, and the insert fails on the unique key. All should be skipped.
-func TestKnownIssue_MoreThanHundredAdminsBreakTheOrdinaryPage(t *testing.T) {
+func TestGroupMemberList_OrdinaryPageSkipsMoreThanHundredAdmins(t *testing.T) {
 	f := newGrpFixture(t)
 	f.seedGroups(grpInfo("g1"))
 	members := []*sdkws.GroupMemberFullInfo{grpMember("g1", "owner", constant.GroupOwner)}
@@ -586,8 +630,8 @@ func TestKnownIssue_MoreThanHundredAdminsBreakTheOrdinaryPage(t *testing.T) {
 	members = append(members, grpMember("g1", "bob", constant.GroupOrdinaryUsers))
 	f.seedMembers(members...)
 	f.allMembers(members...)
-	if _, err := f.g.GetGroupMemberList(f.ctx, "g1", constant.GroupFilterOrdinaryUsers, 0, 10); err == nil {
-		t.Fatal("no error: all admins are skipped now, update this test")
-	}
-	f.equal("fetched although local", grpSent(f.api, api.GetGroupMembersInfo).UserIDs, []string{"admin099"})
+	got, err := f.g.GetGroupMemberList(f.ctx, "g1", constant.GroupFilterOrdinaryUsers, 0, 10)
+	f.must(err)
+	f.equal("ordinary members", grpLocalIDs(got), []string{"bob"})
+	f.equal("requests", f.api.count(api.GetGroupMembersInfo.Route()), 0)
 }

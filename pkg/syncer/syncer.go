@@ -271,10 +271,17 @@ func (s *Syncer[T, RESP, V]) Sync(ctx context.Context, serverData []T, localData
 		return s.uuid(item)
 	})
 
+	seen := make(map[V]struct{}, len(serverData))
+
 	// Iterate through server data to sync with local data.
 	for i := range serverData {
 		server := serverData[i]
 		id := s.uuid(server)
+		// A list read page by page repeats an entry when it changes between two pages.
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
 		local, ok := localMap[id]
 
 		// If the item doesn't exist locally, insert it.
@@ -360,18 +367,48 @@ func (s *Syncer[T, RESP, V]) FullSync(ctx context.Context, entityID string) (err
 	//	return nil
 	//}
 
+	// Get batch req
+	batchReq := s.batchPageReq(entityID)
+
+	// Pull all pages before touching the local table, a failed request must not lose the local rows.
+	var pages [][]T
+	seen := make(map[V]struct{})
+	collect := func(_ context.Context, items []T) error {
+		unique := make([]T, 0, len(items))
+		for _, item := range items {
+			id := s.uuid(item)
+			if _, ok := seen[id]; !ok {
+				seen[id] = struct{}{}
+				unique = append(unique, item)
+			}
+		}
+		pages = append(pages, unique)
+		return nil
+	}
+	if err = network.FetchAndInsertPagedData(ctx, s.reqApiRouter, batchReq, s.batchPageRespConvertFunc,
+		collect, s.insert, s.fullSyncLimit); err != nil {
+		return errs.New("full sync fetch failed", "err", err.Error(), "type", s.ts)
+	}
+
 	// Clear local table data
 	if err = s.deleteAll(ctx, entityID); err != nil {
 		return errs.New("full sync delete all failed", "err", err.Error(), "type", s.ts)
 	}
 
-	// Get batch req
-	batchReq := s.batchPageReq(entityID)
-
-	// Batch page pull data and insert server data
-	if err = network.FetchAndInsertPagedData(ctx, s.reqApiRouter, batchReq, s.batchPageRespConvertFunc,
-		s.batchInsert, s.insert, s.fullSyncLimit); err != nil {
-		return errs.New("full sync batch insert failed", "err", err.Error(), "type", s.ts)
+	// Insert server data, one by one if a page is rejected as a whole
+	var insertErr error
+	for _, items := range pages {
+		if s.batchInsert(ctx, items) == nil {
+			continue
+		}
+		for _, item := range items {
+			if e := s.insert(ctx, item); e != nil && insertErr == nil {
+				insertErr = e
+			}
+		}
+	}
+	if insertErr != nil {
+		return errs.New("full sync batch insert failed", "err", insertErr.Error(), "type", s.ts)
 	}
 
 	return nil

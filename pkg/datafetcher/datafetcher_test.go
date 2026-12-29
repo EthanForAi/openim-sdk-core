@@ -13,6 +13,7 @@ import (
 	"github.com/openimsdk/openim-sdk-core/v3/pkg/constant"
 	"github.com/openimsdk/openim-sdk-core/v3/pkg/db"
 	"github.com/openimsdk/openim-sdk-core/v3/pkg/db/model_struct"
+	"github.com/openimsdk/openim-sdk-core/v3/pkg/sdkerrs"
 	"github.com/openimsdk/tools/errs"
 )
 
@@ -307,10 +308,8 @@ func TestFetchWithPaginationV2_ReportsTheEndOfTheList(t *testing.T) {
 	}
 }
 
-// KNOWN ISSUE, current behavior. offset and count come from the app (GetFriendListPage,
-// GetJoinedGroupListPage, GetGroupMemberList) and are not checked, so a negative value panics.
-// It should return ErrArgs.
-func TestKnownIssue_NegativePageArgumentsPanic(t *testing.T) {
+// offset and count come from the app (GetFriendListPage, GetJoinedGroupListPage, GetGroupMemberList).
+func TestFetchWithPagination_NegativeArgumentsAreRejected(t *testing.T) {
 	tests := []struct {
 		name          string
 		offset, limit int
@@ -322,12 +321,27 @@ func TestKnownIssue_NegativePageArgumentsPanic(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			f := newFetchFixture(t, []string{"a", "b"}, "a", "b")
-			defer func() {
-				if recover() == nil {
-					t.Fatal("no panic: the arguments are checked now, update this test")
-				}
-			}()
-			_, _ = f.fetcher.FetchWithPagination(context.Background(), tt.offset, tt.limit)
+			if _, err := f.fetcher.FetchWithPagination(context.Background(), tt.offset, tt.limit); !sdkerrs.ErrArgs.Is(err) {
+				t.Fatalf("err = %v, want ErrArgs", err)
+			}
+			if _, _, err := f.fetcher.FetchWithPaginationV2(context.Background(), tt.offset, tt.limit); !sdkerrs.ErrArgs.Is(err) {
+				t.Fatalf("V2: err = %v, want ErrArgs", err)
+			}
 		})
 	}
+}
+
+func TestFetchWithPagination_HugeCountReturnsTheRest(t *testing.T) {
+	f := newFetchFixture(t, []string{"a", "b"}, "a", "b")
+	rows, err := f.fetcher.FetchWithPagination(context.Background(), 1, math.MaxInt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.want("rows", len(rows), 1)
+	rows, isEnd, err := f.fetcher.FetchWithPaginationV2(context.Background(), 1, math.MaxInt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.want("V2 rows", len(rows), 1)
+	f.want("isEnd", isEnd, true)
 }

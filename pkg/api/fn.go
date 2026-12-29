@@ -46,6 +46,41 @@ func ExtractField[A, B, C any](ctx context.Context, fn func(ctx context.Context,
 	return get(resp), nil
 }
 
+// PageFrom returns count rows starting at offset. The server only knows pages, so an offset that is not a
+// multiple of count needs two of them. All rows are returned if count is not positive.
+// The Pagination of req must be set.
+func PageFrom[Req pagination, Resp any, Elem any](ctx context.Context, req Req, offset, count int32, api func(ctx context.Context, req Req) (*Resp, error), fn func(*Resp) []Elem) ([]Elem, error) {
+	if count <= 0 {
+		return Page(ctx, req, api, fn)
+	}
+	if offset < 0 {
+		offset = 0
+	}
+	req.GetPagination().PageNumber = offset/count + 1
+	req.GetPagination().ShowNumber = count
+	resp, err := api(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	rows := fn(resp)
+	skip := int(offset % count)
+	if skip == 0 {
+		return rows, nil
+	}
+	if len(rows) >= int(count) {
+		req.GetPagination().PageNumber++
+		next, err := api(ctx, req)
+		if err != nil {
+			return nil, err
+		}
+		rows = append(rows, fn(next)...)
+	}
+	if skip >= len(rows) {
+		return nil, nil
+	}
+	return rows[skip:min(skip+int(count), len(rows))], nil
+}
+
 type pagination interface {
 	GetPagination() *sdkws.RequestPagination
 }

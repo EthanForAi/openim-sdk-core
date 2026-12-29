@@ -40,6 +40,7 @@ func SetHTTPConfig(proxyURL string) error {
 			if err != nil {
 				return err
 			}
+			transport.Proxy = nil // the clone follows HTTP_PROXY otherwise
 			transport.DialContext = func(_ context.Context, network, address string) (net.Conn, error) { return d.Dial(network, address) }
 			dialer.NetDialContext = transport.DialContext
 		default:

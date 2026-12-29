@@ -5,6 +5,7 @@ import (
 	"sort"
 
 	"github.com/openimsdk/openim-sdk-core/v3/pkg/db/db_interface"
+	"github.com/openimsdk/openim-sdk-core/v3/pkg/sdkerrs"
 	"github.com/openimsdk/tools/errs"
 	"github.com/openimsdk/tools/utils/datautil"
 )
@@ -42,6 +43,9 @@ func NewDataFetcher[T any](db db_interface.VersionSyncModel, tableName string, e
 
 // FetchWithPagination fetches data with pagination and fills missing data from server
 func (ds *DataFetcher[T]) FetchWithPagination(ctx context.Context, offset, limit int) ([]T, error) {
+	if offset < 0 || limit < 0 {
+		return nil, sdkerrs.ErrArgs.WrapMsg("offset and count must not be negative")
+	}
 	versionInfo, err := ds.db.GetVersionSync(ctx, ds.TableName, ds.EntityID)
 	if err != nil {
 		return nil, err
@@ -51,9 +55,9 @@ func (ds *DataFetcher[T]) FetchWithPagination(ctx context.Context, offset, limit
 		return nil, errs.New("offset exceeds the length of the UID list").Wrap()
 	}
 
-	end := offset + limit
-	if end > len(versionInfo.UIDList) {
-		end = len(versionInfo.UIDList)
+	end := len(versionInfo.UIDList)
+	if limit < end-offset {
+		end = offset + limit
 	}
 
 	paginatedUIDs := versionInfo.UIDList[offset:end]
@@ -160,6 +164,9 @@ func (ds *DataFetcher[T]) FetchMissingAndCombineLocal(ctx context.Context, uids 
 
 func (ds *DataFetcher[T]) FetchWithPaginationV2(ctx context.Context, offset, limit int) ([]T, bool, error) {
 	var isEnd bool
+	if offset < 0 || limit < 0 {
+		return nil, isEnd, sdkerrs.ErrArgs.WrapMsg("offset and count must not be negative")
+	}
 	versionInfo, err := ds.db.GetVersionSync(ctx, ds.TableName, ds.EntityID)
 	if err != nil {
 		return nil, isEnd, err
@@ -169,10 +176,11 @@ func (ds *DataFetcher[T]) FetchWithPaginationV2(ctx context.Context, offset, lim
 		return nil, isEnd, errs.New("offset exceeds the length of the UID list").Wrap()
 	}
 
-	end := offset + limit
-	if end >= len(versionInfo.UIDList) {
+	end := len(versionInfo.UIDList)
+	if limit < end-offset {
+		end = offset + limit
+	} else {
 		isEnd = true
-		end = len(versionInfo.UIDList)
 	}
 
 	paginatedUIDs := versionInfo.UIDList[offset:end]

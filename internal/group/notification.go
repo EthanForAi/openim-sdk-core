@@ -170,6 +170,9 @@ func (g *Group) doNotification(ctx context.Context, msg *sdkws.MsgData) error {
 			}
 			g.listener().OnGroupDismissed(utils.StructToJsonString(detail.Group))
 
+			if err := g.markLocalGroupDismissed(ctx, detail.Group.GetGroupID()); err != nil {
+				return err
+			}
 			return g.IncrSyncJoinGroup(ctx)
 		case constant.GroupMemberMutedNotification: // 1512
 			var detail sdkws.GroupMemberMutedTips

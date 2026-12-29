@@ -277,14 +277,16 @@ func (m *MsgSyncer) getNeedSyncConversations(ctx context.Context, maxSeqToSync m
 	}
 }
 
-func (m *MsgSyncer) compareSeqsAndBatchSync(ctx context.Context, maxSeqToSync map[string]int64, pullNums int64) {
+func (m *MsgSyncer) compareSeqsAndBatchSync(ctx context.Context, maxSeqToSync map[string]int64, pullNums int64) error {
 	needSyncSeqMap := make(map[string][2]int64)
 	//when app reinstalled do not pull notifications messages.
 	if m.reinstalled {
 		notificationsSeqMap := make(map[string]int64)
 		messagesSeqMap := make(map[string]int64)
 		for conversationID, seq := range maxSeqToSync {
-			if IsNotification(conversationID) {
+			if _, ok := m.syncedMaxSeqs[conversationID]; ok {
+				messagesSeqMap[conversationID] = seq // known since an earlier attempt, so newer notifications are pulled
+			} else if IsNotification(conversationID) {
 				if seq != 0 { // seq is 0, no need to sync
 					notificationsSeqMap[conversationID] = seq
 				}
@@ -319,15 +321,17 @@ func (m *MsgSyncer) compareSeqsAndBatchSync(ctx context.Context, maxSeqToSync ma
 				needSyncSeqMap[conversationID] = [2]int64{0, maxSeq}
 			}
 		}
-		defer func() {
-			if err := m.db.SetAppSDKVersion(ctx, &model_struct.LocalAppSDKVersion{
-				Installed: true,
-			}); err != nil {
-				log.ZError(ctx, "SetAppSDKVersion err", err)
-			}
-			m.reinstalled = false
-		}()
-		_ = m.syncAndTriggerReinstallMsgs(ctx, needSyncSeqMap, pullNums)
+		// After a failure the next attempt still counts as the first one after the installation.
+		if err := m.syncAndTriggerReinstallMsgs(ctx, needSyncSeqMap, pullNums); err != nil {
+			return err
+		}
+		if err := m.db.SetAppSDKVersion(ctx, &model_struct.LocalAppSDKVersion{
+			Installed: true,
+		}); err != nil {
+			log.ZError(ctx, "SetAppSDKVersion err", err)
+		}
+		m.reinstalled = false
+		return nil
 	} else {
 		for conversationID, maxSeq := range maxSeqToSync {
 			if syncedMaxSeq, ok := m.syncedMaxSeqs[conversationID]; ok {
@@ -340,7 +344,7 @@ func (m *MsgSyncer) compareSeqsAndBatchSync(ctx context.Context, maxSeqToSync ma
 				}
 			}
 		}
-		_ = m.syncAndTriggerMsgs(ctx, needSyncSeqMap, pullNums)
+		return m.syncAndTriggerMsgs(ctx, needSyncSeqMap, pullNums)
 	}
 }
 
@@ -462,7 +466,10 @@ func (m *MsgSyncer) doConnected(ctx context.Context) {
 		return
 	}
 
-	m.compareSeqsAndBatchSync(ctx, resp.MaxSeqs, connectPullNums)
+	if err := m.compareSeqsAndBatchSync(ctx, resp.MaxSeqs, connectPullNums); err != nil {
+		common.DispatchSyncFlag(ctx, constant.MsgSyncFailed, m.conversationEventQueue)
+		return
+	}
 	if reinstalled {
 		common.DispatchSyncFlag(ctx, constant.AppDataSyncFinish, m.conversationEventQueue)
 	} else {
@@ -479,7 +486,7 @@ func (m *MsgSyncer) doWakeupDataSync(ctx context.Context) {
 	} else {
 		log.ZDebug(ctx, "get max seq success", "resp", resp.MaxSeqs)
 	}
-	m.compareSeqsAndBatchSync(ctx, resp.MaxSeqs, defaultPullNums)
+	_ = m.compareSeqsAndBatchSync(ctx, resp.MaxSeqs, defaultPullNums)
 }
 
 func (m *MsgSyncer) doIMMessageSync(ctx context.Context, conversationIDs []string) {
@@ -497,7 +504,7 @@ func (m *MsgSyncer) doIMMessageSync(ctx context.Context, conversationIDs []strin
 	for conversationID, seqs := range resp.Seqs {
 		maxSeqMap[conversationID] = seqs.MaxSeq
 	}
-	m.compareSeqsAndBatchSync(ctx, maxSeqMap, defaultPullNums)
+	_ = m.compareSeqsAndBatchSync(ctx, maxSeqMap, defaultPullNums)
 }
 
 func IsNotification(conversationID string) bool {

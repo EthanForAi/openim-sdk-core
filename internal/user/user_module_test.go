@@ -418,18 +418,12 @@ func TestGetUsersInfo_UpdatesTheConversationsOfStrangers(t *testing.T) {
 	f.equal("updates", f.commands(), usrNameUpdates("stranger", "S", "face-stranger"))
 }
 
-// KNOWN ISSUE, current behavior. GetConversationByUserID returns an empty conversation instead of
-// ErrRecordNotFound, so looking up a user without a conversation sends two updates with session type 0,
-// which the conversation module logs as errors. Nothing should be sent.
-func TestKnownIssue_UserWithoutConversationSendsUselessUpdates(t *testing.T) {
+func TestGetUsersInfo_UserWithoutConversationSendsNoUpdates(t *testing.T) {
 	f := newUsrFixture(t)
 	f.serverUsers(usrInfo("bob", "B"))
 	_, err := f.u.GetUsersInfo(f.ctx, []string{"bob"})
 	f.must(err)
-	f.equal("updates", f.commands(), []any{
-		common.UpdateConNode{Action: constant.UpdateConFaceUrlAndNickName, Args: common.SourceIDAndSessionType{SourceID: "bob", FaceURL: "face-bob", Nickname: "B"}},
-		common.UpdateMessageNode{Action: constant.UpdateMsgFaceUrlAndNickName, Args: common.UpdateMessageInfo{UserID: "bob", FaceURL: "face-bob", Nickname: "B"}},
-	})
+	f.equal("updates", len(f.commands()), 0)
 }
 
 func TestGetUsersInfo_CacheAndErrors(t *testing.T) {

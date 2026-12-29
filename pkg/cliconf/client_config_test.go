@@ -112,10 +112,7 @@ func TestClientConfig_CallerMayStopWaiting(t *testing.T) {
 	}
 }
 
-// KNOWN ISSUE, current behavior. A failed request is cached like a result, so every later call gets the old error
-// although the server works again. Only a new login or a lost connection clears it.
-// Right behavior: ask again on the next call.
-func TestKnownIssue_FailedConfigRequestIsCached(t *testing.T) {
+func TestClientConfig_FailedRequestIsRepeatedByTheNextCall(t *testing.T) {
 	ctx, requests := newConfigServer(t, func(n int64, _ string) string {
 		if n == 1 {
 			return `{"errCode":500,"errMsg":"server busy"}`
@@ -123,54 +120,56 @@ func TestKnownIssue_FailedConfigRequestIsCached(t *testing.T) {
 		return configBody("7")
 	})
 	c := &clientConfig{}
+	if _, err := c.GetConfig(ctx); err == nil {
+		t.Fatal("the error was lost")
+	}
 	for i := 0; i < 3; i++ {
-		if _, err := c.GetConfig(ctx); err == nil {
-			t.Fatal("the request was repeated, the issue is fixed")
+		if conf, err := c.GetConfig(ctx); err != nil || conf.ConversationActiveNum != 7 {
+			t.Fatalf("config = %+v, %v", conf, err)
 		}
 	}
-	if requests.Load() != 1 {
-		t.Fatalf("%d requests", requests.Load())
-	}
-	c.ClearConfig()
-	if _, err := c.GetConfig(ctx); err != nil {
-		t.Fatal(err)
+	if requests.Load() != 2 { // the result is cached, the failure is not
+		t.Fatalf("%d requests, want 2", requests.Load())
 	}
 }
 
-// KNOWN ISSUE, current behavior. When the configuration is cleared while a request is running (a login or a lost
-// connection), the loading goroutine sees that it is outdated and starts over, but it can never become current again.
-// It requests without a pause for 10 s and then spins forever, and callers that already wait are never woken up.
-// Right behavior: end the outdated load, and let its waiters use the new one.
-func TestKnownIssue_ClearingDuringALoadRequestsForever(t *testing.T) {
+// A login or a lost connection clears the configuration, also while a request is running. The outdated load ends
+// and its waiters use the new one.
+func TestClientConfig_ClearingDuringALoadGivesTheNewConfig(t *testing.T) {
 	inFirst, release := make(chan struct{}), make(chan struct{})
 	ctx, requests := newConfigServer(t, func(n int64, _ string) string {
 		if n == 1 {
 			close(inFirst)
 			<-release
+			return configBody("7")
 		}
-		return configBody("7")
+		return configBody("8")
 	})
 	c := &clientConfig{}
-	res := make(chan error, 1)
-	go func() { _, err := c.GetConfig(ctx); res <- err }()
+	res := make(chan int, 1)
+	go func() {
+		conf, err := c.GetConfig(ctx)
+		if err != nil {
+			t.Error(err)
+			conf = &ClientConfig{}
+		}
+		res <- conf.ConversationActiveNum
+	}()
 	<-inFirst
 	outdated := c.config.Load()
-	defer c.config.Store(outdated) // end the loop, otherwise it would never stop
 	c.ClearConfig()
 	close(release)
-	for deadline := time.Now().Add(waitLimit); requests.Load() < 5; time.Sleep(time.Millisecond) {
-		if time.Now().After(deadline) {
-			t.Fatalf("only %d requests, the issue is fixed", requests.Load())
-		}
-	}
-	if len(res) != 0 {
-		t.Fatal("the waiting caller was woken up, the issue is fixed")
-	}
-	c.config.Store(outdated)
 	select {
-	case <-res:
+	case got := <-res:
+		if got != 8 {
+			t.Fatalf("active number = %d, want 8", got)
+		}
 	case <-time.After(waitLimit):
-		t.Fatal("the loop did not end")
+		c.config.Store(outdated) // end the loop
+		t.Fatal("the waiting caller was not woken up")
+	}
+	if requests.Load() != 2 {
+		t.Fatalf("%d requests, want 2", requests.Load())
 	}
 }
 

@@ -230,6 +230,17 @@ func TestSyncFlags(t *testing.T) {
 		e.syncFlag(constant.AppDataSyncFinish)
 		cmsgEq(t, "events at the end", e.progress(), "SyncStart[] SyncProgress[100] SyncFinish[true] SyncFailed[]")
 	})
+	t.Run("first login repeated after a failure", func(t *testing.T) {
+		t.Parallel()
+		e := newCmsgEnv(t).connect()
+		e.syncFlag(constant.AppDataSyncStart)
+		e.c.msgOffset = 5 // conversations delivered before the failure
+		e.syncFlag(constant.MsgSyncFailed)
+		e.rec.reset()
+		e.syncFlag(constant.AppDataSyncStart)
+		cmsgEq(t, "events", e.progress(), "SyncStart[true] SyncProgress[1 4 10] SyncFinish[] SyncFailed[]")
+		cmsgEq(t, "delivered", e.c.msgOffset, 0)
+	})
 	t.Run("later logins", func(t *testing.T) {
 		t.Parallel()
 		e := newCmsgEnv(t).connect()

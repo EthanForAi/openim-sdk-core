@@ -108,6 +108,9 @@ type LongConnMgr struct {
 	sub *subscription
 
 	mb *MessageBatcher
+
+	// Closed when the current connection ends, see SetConnectionStatus. Guarded by w.
+	lost chan struct{}
 }
 
 type Message struct {
@@ -235,8 +238,10 @@ func (c *LongConnMgr) readPump(ctx context.Context, fgCtx context.Context) {
 	}()
 
 	log.ZDebug(ctx, "readPump start", "goroutine ID:", getGoroutineID())
+	// After a return to the foreground another read loop may already use a new connection, so only close our own.
+	var lost chan struct{}
 	defer func() {
-		_ = c.close()
+		_ = c.closeConn(lost)
 		log.ZWarn(c.ctx, "readPump closed", c.closedErr)
 	}()
 	connNum := 0
@@ -260,15 +265,16 @@ func (c *LongConnMgr) readPump(ctx context.Context, fgCtx context.Context) {
 		}
 		if err != nil {
 			log.ZWarn(c.ctx, "reConn", err)
-			time.Sleep(c.reconnectStrategy.GetSleepInterval())
+			c.waitReconnect(ctx, fgCtx)
 			continue
 		}
+		lost = c.connLost()
 		c.conn.SetReadLimit(maxMessageSize)
 		_ = c.conn.SetReadDeadline(pongWait)
 		messageType, message, err := c.conn.ReadMessage()
 		if err != nil {
 			log.ZError(c.ctx, "readMessage err", err, "goroutine ID:", getGoroutineID(), "addr", c.conn.LocalAddr())
-			_ = c.close()
+			_ = c.closeConn(lost)
 			cliconf.ClearConfig()
 			c.sub.onConnClosed(err)
 			continue
@@ -276,6 +282,14 @@ func (c *LongConnMgr) readPump(ctx context.Context, fgCtx context.Context) {
 		switch messageType {
 		case MessageBinary:
 			err := c.handleMessage(message)
+			if sdkerrs.ErrMsgDeCompression.Is(err) || sdkerrs.ErrMsgDecodeBinaryWs.Is(err) {
+				// The frame may have been a push, so reconnect to synchronize what was missed.
+				_ = c.closeConn(lost)
+				cliconf.ClearConfig()
+				c.sub.onConnClosed(err)
+				c.waitReconnect(ctx, fgCtx)
+				continue
+			}
 			if err != nil {
 				c.closedErr = err
 				return
@@ -288,6 +302,17 @@ func (c *LongConnMgr) readPump(ctx context.Context, fgCtx context.Context) {
 			return
 		default:
 		}
+	}
+}
+
+// waitReconnect waits before the next attempt to connect, or until the user logs out or the app goes to the background.
+func (c *LongConnMgr) waitReconnect(ctx, fgCtx context.Context) {
+	timer := time.NewTimer(c.reconnectStrategy.GetSleepInterval())
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+	case <-fgCtx.Done():
+	case <-timer.C:
 	}
 }
 
@@ -439,6 +464,12 @@ func (c *LongConnMgr) dispatchMessage(message Message) {
 			log.ZError(c.ctx, "writeBinaryMsgAndRetry failed", err, "wsReq", message.Message)
 		}
 
+		if err == errAnswerLost && message.Message.ReqIdentifier == constant.SendMsg {
+			// The server may have stored the message, and the sender looks for it in the local database after the
+			// timeout. Give the reconnected session the usual time to synchronize it, without blocking other requests.
+			time.AfterFunc(sendAndWaitTime, func() { message.Resp <- resp })
+			return
+		}
 	}
 	if nErr := c.Syncer.notifyCh(message.Resp, resp, 1); nErr != nil {
 		log.ZError(c.ctx, "TriggerCmdNewMsgCome failed", nErr, "wsResp", resp)
@@ -556,8 +587,11 @@ func getGoroutineID() int64 {
 	return id
 }
 
+// errAnswerLost has the code of a timeout, because it is also unknown whether the server handled the request.
+var errAnswerLost = sdkerrs.ErrNetworkTimeOut.WrapMsg("connection lost while waiting for the answer")
+
 func (c *LongConnMgr) sendAndWaitResp(msg *GeneralWsReq) (*GeneralWsResp, error) {
-	tempChan, err := c.writeBinaryMsgAndRetry(msg)
+	tempChan, lost, err := c.writeBinaryMsgAndRetry(msg)
 	defer c.Syncer.DelCh(msg.MsgIncr)
 	if err != nil {
 		return nil, err
@@ -565,6 +599,13 @@ func (c *LongConnMgr) sendAndWaitResp(msg *GeneralWsReq) (*GeneralWsResp, error)
 		select {
 		case resp := <-tempChan:
 			return resp, nil
+		case <-lost:
+			select {
+			case resp := <-tempChan: // arrived before the connection ended
+				return resp, nil
+			default:
+				return nil, errAnswerLost
+			}
 		case <-time.After(sendAndWaitTime):
 			return nil, sdkerrs.ErrNetworkTimeOut
 		}
@@ -572,14 +613,15 @@ func (c *LongConnMgr) sendAndWaitResp(msg *GeneralWsReq) (*GeneralWsResp, error)
 	}
 }
 
-func (c *LongConnMgr) writeBinaryMsgAndRetry(msg *GeneralWsReq) (chan *GeneralWsResp, error) {
+// writeBinaryMsgAndRetry also returns the channel that is closed when the connection used for the request ends.
+func (c *LongConnMgr) writeBinaryMsgAndRetry(msg *GeneralWsReq) (chan *GeneralWsResp, chan struct{}, error) {
 	msgIncr, tempChan := c.Syncer.AddCh(msg.SendID)
 	msg.MsgIncr = msgIncr
 	if c.GetConnectionStatus() != Connected && msg.ReqIdentifier == constant.GetNewestSeq {
-		return tempChan, sdkerrs.ErrNetwork.WrapMsg("connection closed,conning...")
+		return tempChan, nil, sdkerrs.ErrNetwork.WrapMsg("connection closed,conning...")
 	}
 	for i := 0; i < maxReconnectAttempts; i++ {
-		err := c.writeBinaryMsg(*msg)
+		lost, err := c.writeBinaryMsgOnConn(*msg)
 		if err != nil {
 			log.ZError(c.ctx, "send binary message error", err, "message", msg)
 			c.closedErr = err
@@ -587,10 +629,17 @@ func (c *LongConnMgr) writeBinaryMsgAndRetry(msg *GeneralWsReq) (chan *GeneralWs
 			time.Sleep(time.Second * 1)
 			continue
 		} else {
-			return tempChan, nil
+			return tempChan, lost, nil
 		}
 	}
-	return nil, sdkerrs.ErrNetwork.WrapMsg("send binary message error")
+	return nil, nil, sdkerrs.ErrNetwork.WrapMsg("send binary message error")
+}
+
+func (c *LongConnMgr) writeBinaryMsgOnConn(req GeneralWsReq) (chan struct{}, error) {
+	c.connWrite.Lock() // no reconnect in between
+	defer c.connWrite.Unlock()
+	lost := c.connLost()
+	return lost, c.writeBinaryMsgNoLock(req)
 }
 
 func (c *LongConnMgr) writeBinaryMsgAndNotRetry(msg *GeneralWsReq) (chan *GeneralWsResp, error) {
@@ -659,12 +708,37 @@ func (c *LongConnMgr) writeBinaryMsgNoLock(req GeneralWsReq) error {
 func (c *LongConnMgr) close() error {
 	c.w.Lock()
 	defer c.w.Unlock()
+	return c.closeNoLock()
+}
+
+func (c *LongConnMgr) closeNoLock() error {
 	if c.connStatus == Closed || c.connStatus == Connecting || c.connStatus == DefaultNotConnect {
 		return nil
 	}
 	c.connStatus = Closed
 	log.ZWarn(c.ctx, "conn closed", c.closedErr)
+	if c.lost != nil {
+		close(c.lost)
+		c.lost = nil
+	}
 	return c.conn.Close()
+}
+
+// closeConn closes the connection that connLost returned the channel for, unless it has ended already.
+func (c *LongConnMgr) closeConn(lost chan struct{}) error {
+	c.w.Lock()
+	defer c.w.Unlock()
+	if lost == nil || c.lost != lost {
+		return nil
+	}
+	return c.closeNoLock()
+}
+
+// connLost returns the channel that is closed when the current connection ends, or nil without a connection.
+func (c *LongConnMgr) connLost() chan struct{} {
+	c.w.Lock()
+	defer c.w.Unlock()
+	return c.lost
 }
 
 func (c *LongConnMgr) handleMessage(message []byte) error {
@@ -726,14 +800,17 @@ func (c *LongConnMgr) handleMessage(message []byte) error {
 			log.ZError(ctx, "handlerUserOnlineChange failed", err, "wsResp", wsResp)
 		}
 	default:
-		return sdkerrs.ErrMsgBinaryTypeNotSupport
+		// Sent by a newer server. This must not end the connection.
+		log.ZWarn(ctx, "unknown message type", sdkerrs.ErrMsgBinaryTypeNotSupport, "reqIdentifier", wsResp.ReqIdentifier)
 	}
 	return nil
 }
 
 func (c *LongConnMgr) handlerUserOnlineChange(ctx context.Context, wsResp GeneralWsResp) error {
 	if wsResp.ErrCode != 0 {
-		return errs.New("handlerUserOnlineChange failed")
+		err := errs.NewCodeError(wsResp.ErrCode, wsResp.ErrMsg)
+		c.sub.requestFailed(err)
+		return err
 	}
 	var tips sdkws.SubUserOnlineStatusTips
 	if err := proto.Unmarshal(wsResp.Data, &tips); err != nil {
@@ -827,6 +904,9 @@ func (c *LongConnMgr) GetConnectionStatus() int {
 func (c *LongConnMgr) SetConnectionStatus(status int) {
 	c.w.Lock()
 	defer c.w.Unlock()
+	if status == Connected && c.connStatus != Connected {
+		c.lost = make(chan struct{})
+	}
 	c.connStatus = status
 }
 
@@ -855,9 +935,10 @@ func (c *LongConnMgr) reConn(ctx context.Context, num *int) (needRecon bool, err
 	if err != nil {
 		c.SetConnectionStatus(Closed)
 		if resp != nil {
-			body, err := io.ReadAll(resp.Body)
-			if err != nil {
-				return true, err
+			body, readErr := io.ReadAll(resp.Body)
+			if readErr != nil {
+				c.listener().OnConnectFailed(sdkerrs.NetworkError, err.Error())
+				return true, readErr
 			}
 			log.ZInfo(ctx, "reConn resp", "body", string(body))
 			var apiResp struct {
@@ -865,9 +946,11 @@ func (c *LongConnMgr) reConn(ctx context.Context, num *int) (needRecon bool, err
 				ErrMsg  string `json:"errMsg"`
 				ErrDlt  string `json:"errDlt"`
 			}
-			if err := json.Unmarshal(body, &apiResp); err != nil {
-				return true, err
+			if jsonErr := json.Unmarshal(body, &apiResp); jsonErr != nil {
+				c.listener().OnConnectFailed(sdkerrs.NetworkError, err.Error())
+				return true, jsonErr
 			}
+			dialErr := err
 			err = errs.NewCodeError(apiResp.ErrCode, apiResp.ErrMsg).WithDetail(apiResp.ErrDlt).Wrap()
 			ccontext.GetApiErrCodeCallback(ctx).OnError(ctx, err)
 			switch apiResp.ErrCode {
@@ -880,7 +963,11 @@ func (c *LongConnMgr) reConn(ctx context.Context, num *int) (needRecon bool, err
 				errs.TokenNotExistError,
 				errs.TokenKickedError:
 				return false, err
+			case 0:
+				c.listener().OnConnectFailed(sdkerrs.NetworkError, dialErr.Error())
+				return true, err
 			default:
+				c.listener().OnConnectFailed(int32(apiResp.ErrCode), apiResp.ErrMsg)
 				return true, err
 			}
 		}

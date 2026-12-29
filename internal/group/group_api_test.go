@@ -2,6 +2,7 @@ package group
 
 import (
 	"context"
+	"fmt"
 	"math"
 	"testing"
 
@@ -68,7 +69,7 @@ func grpActions() []grpAction {
 		{"DismissGroup", api.DismissGroup.Route(), func(g *Group, ctx context.Context) error { return g.DismissGroup(ctx, "g1") }, joined},
 		{"SetGroupInfo", api.SetGroupInfoEx.Route(), func(g *Group, ctx context.Context) error {
 			return g.SetGroupInfo(ctx, &group.SetGroupInfoExReq{GroupID: "g1", GroupName: wrapperspb.String("n")})
-		}, joined},
+		}, members},
 		{"ChangeGroupMute on", api.MuteGroup.Route(), func(g *Group, ctx context.Context) error { return g.ChangeGroupMute(ctx, "g1", true) }, members},
 		{"ChangeGroupMute off", api.CancelMuteGroup.Route(), func(g *Group, ctx context.Context) error { return g.ChangeGroupMute(ctx, "g1", false) }, members},
 		{"ChangeGroupMemberMute on", api.MuteGroupMember.Route(), func(g *Group, ctx context.Context) error { return g.ChangeGroupMemberMute(ctx, "g1", "bob", 60) }, ""},
@@ -217,28 +218,34 @@ func TestQuitGroup_RemovesTheGroupLocally(t *testing.T) {
 	f.equal("joined", joined, false)
 }
 
-// KNOWN ISSUE, current behavior. A negative number of seconds is converted to uint32, so -1 asks the
-// server to mute the member for 136 years. It should return ErrArgs.
-func TestKnownIssue_NegativeMuteSecondsBecomeHuge(t *testing.T) {
+// Converted to uint32, -1 would mute the member for 136 years.
+func TestChangeGroupMemberMute_SecondsOutOfRangeAreRejected(t *testing.T) {
 	f := newGrpFixture(t)
 	f.api.accept()
-	f.must(f.g.ChangeGroupMemberMute(f.ctx, "g1", "bob", -1))
+	for _, seconds := range []int{-1, math.MinInt32, math.MaxUint32 + 1} {
+		if err := f.g.ChangeGroupMemberMute(f.ctx, "g1", "bob", seconds); !sdkerrs.ErrArgs.Is(err) {
+			t.Fatalf("%d seconds: err = %v, want ErrArgs", seconds, err)
+		}
+	}
+	f.equal("requests", f.api.routes(), []string(nil))
+	f.must(f.g.ChangeGroupMemberMute(f.ctx, "g1", "bob", math.MaxUint32))
 	f.equal("seconds", grpSent(f.api, api.MuteGroupMember).MutedSeconds, uint32(math.MaxUint32))
 }
 
-// KNOWN ISSUE, current behavior. The server raises only the member version when the group info changes,
-// but SetGroupInfo syncs only the joined groups. After a successful call the local group still has the old
-// name until the notification arrives. It should sync the members like ChangeGroupMute does.
-func TestKnownIssue_SetGroupInfoLeavesTheLocalGroupOld(t *testing.T) {
+// The server raises only the member version when the group info changes.
+func TestSetGroupInfo_UpdatesTheLocalGroup(t *testing.T) {
 	f := newGrpFixture(t)
 	f.seedTeam()
 	f.api.accept()
 	f.memberResp(map[string]*group.GetIncrementalGroupMemberResp{"g1": {VersionID: "m1", Version: 2,
 		Group: grpInfo("g1", func(g *sdkws.GroupInfo) { g.GroupName = "new" })}})
 	f.must(f.g.SetGroupInfo(f.ctx, &group.SetGroupInfoExReq{GroupID: "g1", GroupName: wrapperspb.String("new")}))
-	f.equal("group", f.storedGroups(), map[string]string{"g1": "name-g1"})
-	f.must(f.g.IncrSyncGroupAndMember(f.ctx, "g1"))
-	f.equal("group after a member sync", f.storedGroups(), map[string]string{"g1": "new"})
+	f.equal("group", f.storedGroups(), map[string]string{"g1": "new"})
+
+	// An administrator of the app can change a group without being in it; it must not appear as joined.
+	members := f.api.count(api.GetIncrementalGroupMemberBatch.Route())
+	f.must(f.g.SetGroupInfo(f.ctx, &group.SetGroupInfoExReq{GroupID: "foreign", GroupName: wrapperspb.String("new")}))
+	f.equal("member requests", f.api.count(api.GetIncrementalGroupMemberBatch.Route()), members)
 }
 
 func TestGroupApplications_PagesAndFilters(t *testing.T) {
@@ -286,15 +293,24 @@ func TestGroupApplications_PagesAndFilters(t *testing.T) {
 	}
 }
 
-// KNOWN ISSUE, current behavior. offset is turned into a page number, so an offset that is not a multiple
-// of count is rounded down and the app gets rows it already has. It should return the rows from offset on.
-func TestKnownIssue_UnalignedApplicationOffsetIsRoundedDown(t *testing.T) {
+func TestGroupApplications_UnalignedOffsetStartsAtTheOffset(t *testing.T) {
 	f := newGrpFixture(t)
-	grpReply(f.api, api.GetRecvGroupApplicationList, &group.GetGroupApplicationListResp{})
-	_, err := f.g.GetGroupApplicationListAsRecipient(f.ctx, &sdk_params_callback.GetGroupApplicationListAsRecipientReq{Offset: 5, Count: 10})
+	var all []*sdkws.GroupRequest
+	for i := 0; i < 13; i++ {
+		all = append(all, &sdkws.GroupRequest{UserInfo: &sdkws.PublicUserInfo{UserID: "carol"}, GroupInfo: grpInfo("g1"), ReqMsg: fmt.Sprint(i)})
+	}
+	grpHandle(f.api, api.GetRecvGroupApplicationList, func(req *group.GetGroupApplicationListReq) *group.GetGroupApplicationListResp {
+		return &group.GetGroupApplicationListResp{GroupRequests: grpPage(all, req.Pagination)}
+	})
+	grpHandle(f.api, api.GetSendGroupApplicationList, func(req *group.GetUserReqApplicationListReq) *group.GetUserReqApplicationListResp {
+		return &group.GetUserReqApplicationListResp{GroupRequests: grpPage(all, req.Pagination)}
+	})
+	recv, err := f.g.GetGroupApplicationListAsRecipient(f.ctx, &sdk_params_callback.GetGroupApplicationListAsRecipientReq{Offset: 5, Count: 10})
 	f.must(err)
-	p := grpSent(f.api, api.GetRecvGroupApplicationList).Pagination
-	f.equal("page", []int32{p.PageNumber, p.ShowNumber}, []int32{1, 10})
+	sent, err := f.g.GetGroupApplicationListAsApplicant(f.ctx, &sdk_params_callback.GetGroupApplicationListAsApplicantReq{Offset: 2, Count: 10})
+	f.must(err)
+	f.equal("received", []any{len(recv), recv[0].ReqMsg}, []any{8, "5"})
+	f.equal("sent", []any{len(sent), sent[0].ReqMsg, sent[9].ReqMsg}, []any{10, "2", "11"})
 }
 
 func TestGroupApplicationUnhandledCount(t *testing.T) {
@@ -310,29 +326,29 @@ func TestGroupApplicationUnhandledCount(t *testing.T) {
 	f.wantCode(err, grpErrCode)
 }
 
-// KNOWN ISSUE, current behavior. Missing arguments and missing nested data are not checked and panic. The
-// exported SDK functions recover from it, but the app gets a panic text instead of ErrArgs; an application
-// whose applicant no longer exists hides the whole list.
-func TestKnownIssue_MissingArgumentsPanic(t *testing.T) {
-	tests := map[string]func(*grpFixture){
-		"create without group info": func(f *grpFixture) { _, _ = f.g.CreateGroup(f.ctx, &group.CreateGroupReq{}) },
-		"member search without keyword": func(f *grpFixture) {
-			_, _ = f.g.SearchGroupMembers(f.ctx, &sdk_params_callback.SearchGroupMembersParam{GroupID: "g1", IsSearchUserID: true})
-		},
-		"application of a deleted user": func(f *grpFixture) {
-			grpReply(f.api, api.GetRecvGroupApplicationList, &group.GetGroupApplicationListResp{GroupRequests: []*sdkws.GroupRequest{{GroupInfo: grpInfo("g1")}}})
-			_, _ = f.g.GetGroupApplicationListAsRecipient(f.ctx, &sdk_params_callback.GetGroupApplicationListAsRecipientReq{Count: 1})
-		},
+func TestMissingArgumentsAreRejected(t *testing.T) {
+	f := newGrpFixture(t)
+	if _, err := f.g.CreateGroup(f.ctx, &group.CreateGroupReq{}); !sdkerrs.ErrArgs.Is(err) {
+		t.Fatalf("create without group info: err = %v, want ErrArgs", err)
 	}
-	for name, run := range tests {
-		t.Run(name, func(t *testing.T) {
-			f := newGrpFixture(t)
-			defer func() {
-				if recover() == nil {
-					t.Fatal("no panic: the arguments are checked now, update this test")
-				}
-			}()
-			run(f)
-		})
+	if _, err := f.g.SearchGroupMembers(f.ctx, &sdk_params_callback.SearchGroupMembersParam{GroupID: "g1", IsSearchUserID: true}); !sdkerrs.ErrArgs.Is(err) {
+		t.Fatalf("member search without keyword: err = %v, want ErrArgs", err)
 	}
+	f.equal("requests", f.api.routes(), []string(nil))
+}
+
+// An application whose applicant or group no longer exists must not hide the others.
+func TestGroupApplications_DeletedUserOrGroup(t *testing.T) {
+	f := newGrpFixture(t)
+	grpReply(f.api, api.GetRecvGroupApplicationList, &group.GetGroupApplicationListResp{GroupRequests: []*sdkws.GroupRequest{
+		{GroupInfo: grpInfo("g1"), ReqMsg: "no user"},
+		{UserInfo: &sdkws.PublicUserInfo{UserID: "carol"}, ReqMsg: "no group"},
+		{GroupInfo: grpInfo("g1"), UserInfo: &sdkws.PublicUserInfo{UserID: "carol"}, ReqMsg: "hi"}}})
+	got, err := f.g.GetGroupApplicationListAsRecipient(f.ctx, &sdk_params_callback.GetGroupApplicationListAsRecipientReq{Count: 10})
+	f.must(err)
+	var rows []string
+	for _, r := range got {
+		rows = append(rows, r.GroupID+"/"+r.UserID+"/"+r.ReqMsg)
+	}
+	f.equal("applications", rows, []string{"g1//no user", "/carol/no group", "g1/carol/hi"})
 }

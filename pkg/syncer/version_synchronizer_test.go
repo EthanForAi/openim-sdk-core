@@ -455,8 +455,8 @@ func TestCheckVersionSync_FailureKeepsTheOldVersion(t *testing.T) {
 	}
 }
 
-// The server sends "null" when the list is empty.
-func TestIncrementalSync_FullSyncToEmptyEmptiesTheIDs(t *testing.T) {
+// The server sends "null" when the list is empty; the old IDs must not stay in the record.
+func TestIncrementalSync_FullSyncToEmptyClearsTheIDs(t *testing.T) {
 	f := newVerFixture(t)
 	f.store("v1", 3, "a", "b")
 	f.fullIDs = nil
@@ -468,20 +468,17 @@ func TestIncrementalSync_FullSyncToEmptyEmptiesTheIDs(t *testing.T) {
 	f.wantRecord("v2", 5)
 }
 
-// KNOWN ISSUE, current behavior. A pushed insert is appended to the ID list without checking that the ID
-// is already there; IncrementalSync does check. It happens when the full ID list was read just after the
-// version, so the next version repeats a member. A later delete removes only one copy, and the ID stays
-// for ever. The list should hold every ID once.
-func TestKnownIssue_PushedInsertDuplicatesTheID(t *testing.T) {
+// It happens when the full ID list was read just after the version, so the next version repeats a member.
+func TestCheckVersionSync_PushedInsertKeepsTheIDUnique(t *testing.T) {
 	f := newVerFixture(t)
 	f.store("v1", 3, "a", "b")
 	if err := f.synchronizer(&verResp{VersionID: "v1", Version: 4, Insert: rowsOf("b=x")}).CheckVersionSync(); err != nil {
 		t.Fatal(err)
 	}
-	f.wantRecord("v1", 4, "a", "b", "b")
+	f.wantRecord("v1", 4, "a", "b")
 	if err := f.synchronizer(&verResp{VersionID: "v1", Version: 5, Delete: []string{"b"}}).CheckVersionSync(); err != nil {
 		t.Fatal(err)
 	}
 	wantEqual(t, "rows", f.local, map[string]string{"a": "old"})
-	f.wantRecord("v1", 5, "a", "b")
+	f.wantRecord("v1", 5, "a")
 }

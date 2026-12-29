@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"slices"
 	"testing"
 
 	"google.golang.org/protobuf/proto"
@@ -171,14 +172,14 @@ func (f *syncFixture) push(conversationID string, seqs ...int64) {
 }
 
 // delivered drains the queue and returns the seqs handed over for each command and conversation, in order.
-func (f *syncFixture) delivered(cmd string) map[string][]int64 {
+func (f *syncFixture) delivered(cmds ...string) map[string][]int64 {
 	f.t.Helper()
 	res := make(map[string][]int64)
 	for {
 		select {
 		case c := <-f.queue:
-			if c.Cmd != cmd {
-				f.t.Fatalf("unexpected command %q, want %q", c.Cmd, cmd)
+			if !slices.Contains(cmds, c.Cmd) {
+				f.t.Fatalf("unexpected command %q, want %q", c.Cmd, cmds)
 			}
 			var msgs map[string]*sdkws.PullMsgs
 			switch v := c.Value.(type) {

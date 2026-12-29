@@ -73,6 +73,9 @@ func (u *User) GetUsersInfo(ctx context.Context, userIDs []string) ([]*sdk_struc
 			if _, ok := friendMap[userInfo.UserID]; ok {
 				continue
 			}
+			if conversation.ConversationID == "" { // there is no conversation with this user
+				continue
+			}
 			log.ZDebug(ctx, "GetConversationByUserID", "conversation", conversation)
 			if conversation.ShowName != userInfo.Nickname || conversation.FaceURL != userInfo.FaceURL {
 				_ = common.DispatchUpdateConversation(ctx, common.UpdateConNode{Action: constant.UpdateConFaceUrlAndNickName,

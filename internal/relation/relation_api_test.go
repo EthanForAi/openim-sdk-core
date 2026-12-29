@@ -2,6 +2,7 @@ package relation
 
 import (
 	"context"
+	"fmt"
 	"math"
 	"testing"
 
@@ -186,14 +187,33 @@ func TestFriendApplications_PagesAndFilters(t *testing.T) {
 	}
 }
 
-// KNOWN ISSUE, current behavior. offset is turned into a page number, so an offset that is not a multiple
-// of count is rounded down and the app gets rows it already has. It should return the rows from offset on.
-func TestKnownIssue_UnalignedApplicationOffsetIsRoundedDown(t *testing.T) {
+func TestFriendApplications_UnalignedOffsetStartsAtTheOffset(t *testing.T) {
 	f := newRelFixture(t)
-	relReply(f.api, api.GetRecvFriendApplicationList, &relation.GetPaginationFriendsApplyToResp{})
-	_, err := f.r.GetFriendApplicationListAsRecipient(f.ctx, &sdk.GetFriendApplicationListAsRecipientReq{Offset: 15, Count: 10})
+	var all []*sdkws.FriendRequest
+	for i := 0; i < 23; i++ {
+		all = append(all, &sdkws.FriendRequest{ReqMsg: fmt.Sprint(i)})
+	}
+	relHandle(f.api, api.GetRecvFriendApplicationList, func(req *relation.GetPaginationFriendsApplyToReq) *relation.GetPaginationFriendsApplyToResp {
+		return &relation.GetPaginationFriendsApplyToResp{FriendRequests: relPage(all, req.Pagination)}
+	})
+	relHandle(f.api, api.GetSelfFriendApplicationList, func(req *relation.GetPaginationFriendsApplyFromReq) *relation.GetPaginationFriendsApplyFromResp {
+		return &relation.GetPaginationFriendsApplyFromResp{FriendRequests: relPage(all, req.Pagination)}
+	})
+	for _, tt := range []struct {
+		offset, first int32
+		rows          int
+	}{{5, 5, 10}, {15, 15, 8}, {20, 20, 3}, {22, 22, 1}} {
+		recv, err := f.r.GetFriendApplicationListAsRecipient(f.ctx, &sdk.GetFriendApplicationListAsRecipientReq{Offset: tt.offset, Count: 10})
+		f.must(err)
+		self, err := f.r.GetFriendApplicationListAsApplicant(f.ctx, &sdk.GetFriendApplicationListAsApplicantReq{Offset: tt.offset, Count: 10})
+		f.must(err)
+		want := []any{tt.rows, fmt.Sprint(tt.first)}
+		f.equal("received", []any{len(recv), recv[0].ReqMsg}, want)
+		f.equal("sent", []any{len(self), self[0].ReqMsg}, want)
+	}
+	got, err := f.r.GetFriendApplicationListAsRecipient(f.ctx, &sdk.GetFriendApplicationListAsRecipientReq{Offset: 25, Count: 10})
 	f.must(err)
-	f.equal("page", relSent(f.api, api.GetRecvFriendApplicationList).Pagination.PageNumber, int32(2))
+	f.equal("beyond the end", len(got), 0)
 }
 
 func TestFriendApplicationUnhandledCount(t *testing.T) {
@@ -300,10 +320,7 @@ func TestFriendListPage_Pages(t *testing.T) {
 	f.equal("stored", f.storedFriends(), []string{"a", "b", "c"})
 }
 
-// KNOWN ISSUE, current behavior. With filterBlack the page is cut from the unfiltered list, twice as long,
-// and filtered afterwards. The next offset does not know how many were removed, so friends appear on two
-// pages, and a page can be empty although friends follow. Pages should be cut from the filtered list.
-func TestKnownIssue_FilteredFriendPagesOverlapOrEndEarly(t *testing.T) {
+func TestFriendListPage_FilteredPagesNeitherOverlapNorEndEarly(t *testing.T) {
 	f := newRelFixture(t)
 	f.seedFriends(relFriend("x"), relFriend("a"), relFriend("b"), relFriend("c"))
 	f.seedBlacks("x")
@@ -313,26 +330,29 @@ func TestKnownIssue_FilteredFriendPagesOverlapOrEndEarly(t *testing.T) {
 		f.must(err)
 		pages = append(pages, relFriendIDs(got))
 	}
-	f.equal("b is on both pages", pages, [][]string{{"a", "b"}, {"b", "c"}})
+	f.equal("pages", pages, [][]string{{"a", "b"}, {"c"}})
 
 	f.seedBlacks("a")
 	got, err := f.r.GetFriendListPage(f.ctx, 0, 1, true)
 	f.must(err)
-	f.equal("first page although b and c follow", relFriendIDs(got), []string{})
+	f.equal("first page", relFriendIDs(got), []string{"b"})
+	got, err = f.r.GetFriendListPage(f.ctx, 4, 2, true)
+	f.must(err)
+	f.equal("beyond the end", len(got), 0)
 }
 
-// KNOWN ISSUE, current behavior. count is doubled as int32, so a large count that means "all" overflows to a
-// negative number and panics. It should return all friends.
-func TestKnownIssue_FilteredFriendPageWithHugeCountPanics(t *testing.T) {
+func TestFriendListPage_FilteredArguments(t *testing.T) {
 	f := newRelFixture(t)
-	f.seedFriends(relFriend("a"))
+	f.seedFriends(relFriend("a"), relFriend("x"), relFriend("b"))
 	f.seedBlacks("x")
-	defer func() {
-		if recover() == nil {
-			t.Fatal("no panic: the overflow is fixed, update this test")
+	got, err := f.r.GetFriendListPage(f.ctx, 1, math.MaxInt32, true)
+	f.must(err)
+	f.equal("a huge count means the rest", relFriendIDs(got), []string{"b"})
+	for _, args := range [][2]int32{{-1, 1}, {0, -1}} {
+		if _, err := f.r.GetFriendListPage(f.ctx, args[0], args[1], true); !sdkerrs.ErrArgs.Is(err) {
+			t.Fatalf("%v: err = %v, want ErrArgs", args, err)
 		}
-	}()
-	_, _ = f.r.GetFriendListPage(f.ctx, 0, math.MaxInt32, true)
+	}
 }
 
 func TestCheckFriend(t *testing.T) {

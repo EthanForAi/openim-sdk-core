@@ -11,6 +11,7 @@ import (
 	"github.com/openimsdk/openim-sdk-core/v3/pkg/ccontext"
 	"github.com/openimsdk/openim-sdk-core/v3/pkg/common"
 	"github.com/openimsdk/openim-sdk-core/v3/pkg/constant"
+	"github.com/openimsdk/openim-sdk-core/v3/pkg/db/model_struct"
 	"github.com/openimsdk/openim-sdk-core/v3/pkg/sdk_params_callback"
 	"github.com/openimsdk/protocol/group"
 	"github.com/openimsdk/protocol/sdkws"
@@ -349,10 +350,7 @@ func TestGetServerJoinGroup_ReadsAllPages(t *testing.T) {
 	f.wantCode(err, grpErrCode)
 }
 
-// KNOWN ISSUE, current behavior. The error of a single group is only logged, because the goroutine drops
-// its return value. CreateGroup, InviteUserToGroup, KickGroupMember and the others report success
-// although the local members are out of date. The error should be returned.
-func TestKnownIssue_MemberSyncErrorIsNotReturned(t *testing.T) {
+func TestMemberSync_ErrorOfOneGroupIsReturned(t *testing.T) {
 	f := newGrpFixture(t)
 	f.seedGroups(grpInfo("g1"), grpInfo("g2"))
 	f.allMembers()
@@ -361,15 +359,13 @@ func TestKnownIssue_MemberSyncErrorIsNotReturned(t *testing.T) {
 		"g1": {VersionID: "m1", Version: 1, Full: true},
 		"g2": {VersionID: "m2", Version: 1, Insert: []*sdkws.GroupMemberFullInfo{grpMember("g2", "bob", constant.GroupOrdinaryUsers)}},
 	})
-	f.must(f.g.IncrSyncGroupAndMember(f.ctx, "g1", "g2"))
+	f.wantCode(f.g.IncrSyncGroupAndMember(f.ctx, "g1", "g2"), grpErrCode)
 	f.wantMemberVersion("g1", "none")
 	f.wantMemberVersion("g2", "m2/1", "bob") // the other group is not affected
 }
 
-// KNOWN ISSUE, current behavior. When an answer is empty the next request is not rebuilt, so with more
-// than 500 groups the same 500 are requested for ever. The server skips dismissed groups, so an answer is
-// empty when all groups of a request are dismissed. It should go on with the remaining groups.
-func TestKnownIssue_EmptyBatchAnswerLoopsForever(t *testing.T) {
+// The server skips dismissed groups, so an answer is empty when all groups of a request are dismissed.
+func TestMemberSync_EmptyBatchAnswerGoesOnWithTheRest(t *testing.T) {
 	f := newGrpFixture(t)
 	var ids []string
 	for i := 0; i < 501; i++ {
@@ -378,18 +374,22 @@ func TestKnownIssue_EmptyBatchAnswerLoopsForever(t *testing.T) {
 	ctx, cancel := context.WithCancel(ccontext.WithOperationID(f.ctx, "loop"))
 	defer cancel()
 	var requests atomic.Int32
+	var mu sync.Mutex
+	asked := make(map[string]int)
 	grpHandle(f.api, api.GetIncrementalGroupMemberBatch, func(req *group.BatchGetIncrementalGroupMemberReq) *group.BatchGetIncrementalGroupMemberResp {
-		if len(req.ReqList) != 500 {
-			t.Errorf("request with %d groups: the loop moved on, update this test", len(req.ReqList))
+		mu.Lock()
+		defer mu.Unlock()
+		for _, r := range req.ReqList {
+			asked[r.GroupID]++
 		}
 		if requests.Add(1) == 6 { // two requests are enough for 501 groups
 			cancel()
 		}
 		return &group.BatchGetIncrementalGroupMemberResp{}
 	})
-	if err := f.g.IncrSyncGroupAndMember(ctx, ids...); err == nil {
-		t.Fatal("the loop ended: update this test")
-	}
+	f.must(f.g.IncrSyncGroupAndMember(ctx, ids...))
+	f.equal("requests", requests.Load(), int32(2))
+	f.equal("groups asked for", len(asked), 501)
 }
 
 func TestSync_DatabaseFailureIsReturned(t *testing.T) {
@@ -427,23 +427,22 @@ func TestSync_DatabaseFailureIsReturned(t *testing.T) {
 	})
 }
 
-// KNOWN ISSUE, current behavior. The full group sync clears only the group table. Members and the member
-// version of a group that was left meanwhile stay on the device, and a search in all groups still finds
-// them. The incremental sync removes them, the full sync should do the same.
-func TestKnownIssue_FullSyncKeepsMembersOfLeftGroups(t *testing.T) {
+func TestJoinedGroupSync_FullSyncRemovesMembersOfLeftGroups(t *testing.T) {
 	f := newGrpFixture(t)
 	f.seedTeam()
+	f.must(f.g.groupMemberSyncer.Sync(f.ctx, []*model_struct.LocalGroupMember{{GroupID: "g2", UserID: "carol"}}, nil, nil, true, true))
 	f.allGroups(grpInfo("g2"))
 	f.joinedResp(&group.GetIncrementalJoinGroupResp{VersionID: "j2", Version: 1, Full: true})
 	f.must(f.g.IncrSyncJoinGroup(f.ctx))
 	f.equal("groups", f.storedGroups(), map[string]string{"g2": "name-g2"})
-	f.wantMemberVersion("g1", "m1/1", "owner", "admin", grpMe, "bob")
+	f.wantMemberVersion("g1", "none")
+	f.equal("members of the other group", len(f.storedMembers("g2")), 1)
 	found, err := f.g.SearchGroupMembers(f.ctx, &sdk_params_callback.SearchGroupMembersParam{KeywordList: []string{"bob"}, IsSearchUserID: true, Count: 10})
 	f.must(err)
-	f.equal("found in the group that was left", len(found), 1)
+	f.equal("found in the group that was left", len(found), 0)
 }
 
-func TestGroupSync_LastGroupLeftDoesNotCountAsJoined(t *testing.T) {
+func TestJoinedGroupSync_FullSyncToNoGroupsMeansNotJoined(t *testing.T) {
 	f := newGrpFixture(t)
 	f.seedTeam()
 	f.allGroups()

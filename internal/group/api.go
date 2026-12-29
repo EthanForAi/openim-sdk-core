@@ -17,9 +17,9 @@ package group
 import (
 	"context"
 	"errors"
+	"math"
 	"time"
 
-	"github.com/openimsdk/openim-sdk-core/v3/pkg/utils"
 	"github.com/openimsdk/tools/errs"
 	"gorm.io/gorm"
 
@@ -37,6 +37,9 @@ import (
 )
 
 func (g *Group) CreateGroup(ctx context.Context, req *group.CreateGroupReq) (*sdkws.GroupInfo, error) {
+	if req.GroupInfo == nil {
+		return nil, sdkerrs.ErrArgs.WrapMsg("groupInfo is empty")
+	}
 	if req.OwnerUserID == "" {
 		req.OwnerUserID = g.loginUserID
 	}
@@ -118,6 +121,9 @@ func (g *Group) ChangeGroupMute(ctx context.Context, groupID string, isMute bool
 }
 
 func (g *Group) ChangeGroupMemberMute(ctx context.Context, groupID, userID string, mutedSeconds int) error {
+	if mutedSeconds < 0 || int64(mutedSeconds) > math.MaxUint32 {
+		return sdkerrs.ErrArgs.WrapMsg("mutedSeconds is out of range")
+	}
 	if mutedSeconds == 0 {
 		return g.cancelMuteGroupMember(ctx, &group.CancelMuteGroupMemberReq{GroupID: groupID, UserID: userID})
 	} else {
@@ -159,7 +165,15 @@ func (g *Group) SetGroupInfo(ctx context.Context, groupInfo *group.SetGroupInfoE
 	g.groupSyncMutex.Lock()
 	defer g.groupSyncMutex.Unlock()
 
-	return g.IncrSyncJoinGroup(ctx)
+	lvs, err := g.db.GetVersionSync(ctx, g.groupTableName(), g.loginUserID)
+	if err != nil && !errs.ErrRecordNotFound.Is(err) {
+		return err
+	}
+	if !datautil.Contain(groupInfo.GroupID, lvs.UIDList...) {
+		return g.IncrSyncJoinGroup(ctx)
+	}
+	// The server raises only the member version, the new group info comes with the member sync.
+	return g.IncrSyncGroupAndMember(ctx, groupInfo.GroupID)
 }
 
 func (g *Group) SetGroupMemberInfo(ctx context.Context, groupMemberInfo *group.SetGroupMemberInfo) error {
@@ -417,6 +431,9 @@ func (g *Group) GetSpecifiedGroupMembersInfo(ctx context.Context, groupID string
 }
 
 func (g *Group) GetGroupMemberList(ctx context.Context, groupID string, filter, offset, count int32) ([]*model_struct.LocalGroupMember, error) {
+	if offset < 0 || count < 0 {
+		return nil, sdkerrs.ErrArgs.WrapMsg("offset and count must not be negative")
+	}
 	g.groupSyncMutex.Lock()
 	defer g.groupSyncMutex.Unlock()
 
@@ -480,8 +497,11 @@ func (g *Group) GetGroupMemberList(ctx context.Context, groupID string, filter, 
 		},
 	)
 	switch filter {
+	case constant.GroupFilterOwner, constant.GroupFilterAdmin, constant.GroupFilterOwnerAndAdmin:
+		// These are always stored locally, the page must be cut after filtering.
+		return g.db.GetGroupMemberListSplit(ctx, groupID, filter, int(offset), int(count))
 	case constant.GroupFilterOrdinaryUsers:
-		groupOwnerAndGroupMember, err := g.db.GetGroupMemberListSplit(ctx, groupID, constant.GroupFilterOwnerAndAdmin, 0, 100)
+		groupOwnerAndGroupMember, err := g.db.GetGroupMemberOwnerAndAdminDB(ctx, groupID)
 		if err != nil {
 			return nil, err
 		}
@@ -497,7 +517,7 @@ func (g *Group) GetGroupMemberList(ctx context.Context, groupID string, filter, 
 }
 
 func (g *Group) GetGroupApplicationListAsRecipient(ctx context.Context, req *sdk_params_callback.GetGroupApplicationListAsRecipientReq) ([]*model_struct.LocalGroupRequest, error) {
-	groupRequests, err := g.getServerAdminGroupApplicationList(ctx, req.GroupIDs, req.HandleResults, utils.GetPageNumber(req.Offset, req.Count), req.Count)
+	groupRequests, err := g.getServerAdminGroupApplicationList(ctx, req.GroupIDs, req.HandleResults, req.Offset, req.Count)
 	if err != nil {
 		return nil, err
 	}
@@ -505,7 +525,7 @@ func (g *Group) GetGroupApplicationListAsRecipient(ctx context.Context, req *sdk
 }
 
 func (g *Group) GetGroupApplicationListAsApplicant(ctx context.Context, req *sdk_params_callback.GetGroupApplicationListAsApplicantReq) ([]*model_struct.LocalGroupRequest, error) {
-	groupRequests, err := g.getServerSelfGroupApplication(ctx, req.GroupIDs, req.HandleResults, utils.GetPageNumber(req.Offset, req.Count), req.Count)
+	groupRequests, err := g.getServerSelfGroupApplication(ctx, req.GroupIDs, req.HandleResults, req.Offset, req.Count)
 	if err != nil {
 		return nil, err
 	}
@@ -513,6 +533,9 @@ func (g *Group) GetGroupApplicationListAsApplicant(ctx context.Context, req *sdk
 }
 
 func (g *Group) SearchGroupMembers(ctx context.Context, searchParam *sdk_params_callback.SearchGroupMembersParam) ([]*model_struct.LocalGroupMember, error) {
+	if len(searchParam.KeywordList) == 0 {
+		return nil, sdkerrs.ErrArgs.WrapMsg("keyword is empty")
+	}
 	return g.db.SearchGroupMembersDB(ctx, searchParam.KeywordList[0], searchParam.GroupID, searchParam.IsSearchMemberNickname, searchParam.IsSearchUserID, searchParam.Offset, searchParam.Count)
 }
 

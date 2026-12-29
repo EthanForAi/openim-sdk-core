@@ -148,7 +148,7 @@ func TestLocalDBVersionSync(t *testing.T) {
 	check("group", ldbUser, `g 9 []`)
 }
 
-// The full ID list from the server is nil once the last friend or group is gone.
+// The full ID list from the server can be nil once the last friend or group is gone.
 func TestLocalDBVersionSyncCanBeResetToEmpty(t *testing.T) {
 	ctx := context.Background()
 	d := ldbNew(t)

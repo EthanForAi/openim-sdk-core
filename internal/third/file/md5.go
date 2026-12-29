@@ -32,7 +32,7 @@ type Md5Reader struct {
 
 func (r *Md5Reader) Read(p []byte) (n int, err error) {
 	n, err = r.r.Read(p)
-	if err == nil && n > 0 {
+	if n > 0 {
 		r.h.Write(p[:n])
 	}
 	return
