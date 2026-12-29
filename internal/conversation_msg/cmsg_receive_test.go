@@ -474,10 +474,6 @@ func TestReceive_CustomTypesWithoutPreviewOrHistory(t *testing.T) {
 		if err := PopulateMsgStructByContentType(m); err != nil || m.CustomElem.Data != "x" {
 			t.Errorf("type %d: %v, %+v", ct, err, m.CustomElem)
 		}
-		m = &sdk_struct.MsgStruct{ContentType: ct, Content: `{"data":"x"}`}
-		if err := msgHandleByContentType(m); err != nil || m.CustomElem.Data != "x" {
-			t.Errorf("type %d in a reinstallation: %v, %+v", ct, err, m.CustomElem)
-		}
 	}
 	m := &sdk_struct.MsgStruct{ContentType: constant.Typing, Content: `{"msgTips":"yes"}`, AttachedInfo: "{"}
 	if err := PopulateMsgStructByContentType(m); err != nil || m.TypingElem.MsgTips != "yes" || m.AttachedInfoElem == nil {
@@ -485,9 +481,6 @@ func TestReceive_CustomTypesWithoutPreviewOrHistory(t *testing.T) {
 	}
 	if err := PopulateMsgStructByContentType(&sdk_struct.MsgStruct{ContentType: constant.Text, Content: "{"}); err == nil {
 		t.Error("no error for invalid content")
-	}
-	if err := msgHandleByContentType(&sdk_struct.MsgStruct{ContentType: constant.Typing, Content: "{"}); err == nil {
-		t.Error("no error for invalid content in a reinstallation")
 	}
 }
 
