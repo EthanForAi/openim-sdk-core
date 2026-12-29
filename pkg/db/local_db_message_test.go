@@ -448,26 +448,34 @@ func TestLocalDBMessage_ListPaging(t *testing.T) {
 	}
 }
 
-// KNOWN ISSUE, current behavior. A message without seq only excludes the start message itself, so paging over several
-// unsent messages of the same millisecond never ends. Right behavior: every message is returned exactly once.
-func TestKnownIssue_LocalDBMessageListPagingLoopsOverUnsentMessagesOfOneMillisecond(t *testing.T) {
+func TestLocalDBMessage_ListPagingReturnsEveryMessageOnce(t *testing.T) {
 	ctx := context.Background()
 	d := ldbNew(t)
 	ldbSeedMsgs(t, d, ldbConv,
 		&model_struct.LocalChatLog{ClientMsgID: "old", Seq: 1, SendTime: 10},
+		&model_struct.LocalChatLog{ClientMsgID: "z", Seq: 2, SendTime: 20},
+		&model_struct.LocalChatLog{ClientMsgID: "b", Seq: 3, SendTime: 20},
 		&model_struct.LocalChatLog{ClientMsgID: "x", SendTime: 20, Status: 3},
-		&model_struct.LocalChatLog{ClientMsgID: "y", SendTime: 20, Status: 3})
-	var seen []string
-	start := &model_struct.LocalChatLog{}
-	for i := 0; i < 6; i++ {
-		page, err := d.GetMessageList(ctx, ldbConv, 1, start.SendTime, start.Seq, start.ClientMsgID, false)
-		ldbNoErr(t, err)
-		ldbEqual(t, "page size", len(page), 1)
-		start = page[0]
-		seen = append(seen, start.ClientMsgID)
-	}
-	if slices.Contains(seen, "old") {
-		t.Fatalf("paging reached the older message, the issue is fixed: %v", seen)
+		&model_struct.LocalChatLog{ClientMsgID: "y", SendTime: 20, Status: 3},
+		&model_struct.LocalChatLog{ClientMsgID: "a", SendTime: 20, Status: 3},
+		&model_struct.LocalChatLog{ClientMsgID: "new", Seq: 4, SendTime: 30})
+	want := []string{"new", "b", "z", "y", "x", "a", "old"}
+	for _, reverse := range []bool{false, true} {
+		for size := 1; size <= len(want); size++ {
+			var seen []*model_struct.LocalChatLog
+			start := &model_struct.LocalChatLog{}
+			for range want {
+				page, err := d.GetMessageList(ctx, ldbConv, size, start.SendTime, start.Seq, start.ClientMsgID, reverse)
+				ldbNoErr(t, err)
+				if len(page) == 0 {
+					break
+				}
+				start = page[len(page)-1]
+				seen = append(seen, page...)
+			}
+			ldbIDs(t, fmt.Sprintf("reverse %v, pages of %d", reverse, size), seen, ldbMsgID, want...)
+		}
+		slices.Reverse(want)
 	}
 }
 
@@ -571,27 +579,52 @@ func TestLocalDBMessage_Search(t *testing.T) {
 	}
 }
 
-// KNOWN ISSUE, current behavior. "%" and "_" in a keyword act as LIKE wildcards.
-// Right behavior: they match only themselves, so "100%" finds one message and "_" finds none here.
-func TestKnownIssue_LocalDBSearchTreatsPercentAndUnderscoreAsWildcards(t *testing.T) {
+func TestLocalDBSearchMatchesPercentUnderscoreAndBackslashLiterally(t *testing.T) {
 	ctx := context.Background()
 	d := ldbNew(t)
-	ldbSeedMsgs(t, d, ldbConv,
-		&model_struct.LocalChatLog{ClientMsgID: "percent", ContentType: 101, SendTime: 2, Content: "100% sure"},
-		&model_struct.LocalChatLog{ClientMsgID: "other", ContentType: 101, SendTime: 1, Content: "1000 users 5"})
-	for _, keyword := range []string{"0%s", "_"} {
-		got, err := d.SearchMessageByKeyword(ctx, []int{101}, nil, []string{keyword}, 0, ldbConv, 0, 9, 0, 10)
-		ldbNoErr(t, err)
-		ldbIDs(t, "keyword "+keyword, got, ldbMsgID, "percent", "other")
+	names := []string{"100%s", "1000 s", "T_m", "Tom", `a\b`, "ab"}
+	for i, name := range names {
+		ldbSeedMsgs(t, d, ldbConv, &model_struct.LocalChatLog{ClientMsgID: name, ContentType: 101, SendTime: int64(i + 1), Content: name})
+		ldbNoErr(t, d.InsertConversation(ctx, &model_struct.LocalConversation{ConversationID: name, ShowName: name}))
+		ldbNoErr(t, d.InsertFriend(ctx, &model_struct.LocalFriend{OwnerUserID: ldbUser, FriendUserID: name, Nickname: name, Remark: name}))
+		ldbNoErr(t, d.InsertGroup(ctx, &model_struct.LocalGroup{GroupID: name, GroupName: name}))
+		ldbNoErr(t, d.InsertGroupMember(ctx, &model_struct.LocalGroupMember{GroupID: "g", UserID: name, Nickname: name}))
 	}
-	ldbNoErr(t, d.InsertConversation(ctx, &model_struct.LocalConversation{ConversationID: "c", ShowName: "Tom"}))
-	convs, err := d.SearchConversations(ctx, "%")
+	friendID := func(f *model_struct.LocalFriend) string { return f.FriendUserID }
+	groupID := func(g *model_struct.LocalGroup) string { return g.GroupID }
+	memberID := func(m *model_struct.LocalGroupMember) string { return m.UserID }
+	for keyword, want := range map[string]string{"0%s": "100%s", "%": "100%s", "_": "T_m", "T_m": "T_m", `\`: `a\b`, `a\b`: `a\b`, "om": "Tom", "tO": "Tom"} {
+		for _, matchType := range []int{0, constant.KeywordMatchOr} {
+			msgs, err := d.SearchMessageByKeyword(ctx, []int{101}, nil, []string{keyword}, matchType, ldbConv, 0, 9, 0, 10)
+			ldbNoErr(t, err)
+			ldbIDs(t, "messages with "+keyword, msgs, ldbMsgID, want)
+			msgs, err = d.SearchMessageByContentTypeAndKeyword(ctx, []int{101}, ldbConv, nil, []string{keyword}, matchType, 0, 9)
+			ldbNoErr(t, err)
+			ldbIDs(t, "messages with "+keyword, msgs, ldbMsgID, want)
+		}
+		convs, err := d.SearchConversations(ctx, keyword)
+		ldbNoErr(t, err)
+		ldbIDs(t, "conversations with "+keyword, convs, ldbConvID, want)
+		for _, by := range [][3]bool{{true, false, false}, {false, true, false}, {false, false, true}, {true, true, true}} {
+			friends, err := d.SearchFriendList(ctx, keyword, by[0], by[1], by[2])
+			ldbNoErr(t, err)
+			ldbIDs(t, "friends with "+keyword, friends, friendID, want)
+		}
+		for _, by := range [][2]bool{{true, false}, {false, true}, {true, true}} {
+			groups, err := d.GetAllGroupInfoByGroupIDOrGroupName(ctx, keyword, by[0], by[1])
+			ldbNoErr(t, err)
+			ldbIDs(t, "groups with "+keyword, groups, groupID, want)
+			members, err := d.SearchGroupMembersDB(ctx, keyword, "g", by[0], by[1], 0, 10)
+			ldbNoErr(t, err)
+			ldbIDs(t, "members with "+keyword, members, memberID, want)
+		}
+	}
+}
+
+func TestLocalDBMessage_PeerMaxSeqWithoutTable(t *testing.T) {
+	seq, err := ldbNew(t).GetConversationPeerNormalMsgSeq(context.Background(), "sg_none")
 	ldbNoErr(t, err)
-	ldbEqual(t, "conversations found by %", len(convs), 1)
-	ldbNoErr(t, d.InsertFriend(ctx, &model_struct.LocalFriend{OwnerUserID: ldbUser, FriendUserID: "f", Nickname: "Tom"}))
-	friends, err := d.SearchFriendList(ctx, "T_m", false, true, false)
-	ldbNoErr(t, err)
-	ldbEqual(t, "friends found by T_m", len(friends), 1)
+	ldbEqual(t, "seq", seq, int64(0))
 }
 
 func TestLocalDBMessage_MarkAsRead(t *testing.T) {

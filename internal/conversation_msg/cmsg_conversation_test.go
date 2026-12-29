@@ -93,14 +93,10 @@ func TestHideConversation(t *testing.T) {
 	cmsgEq(t, "rows", e.hasConv("a"), true)
 }
 
-// KNOWN ISSUE, current behavior. Hiding all conversations when there is none must succeed, there is
-// nothing left to do. The call reports an error.
-func TestKnownIssue_HidingNothingIsAnError(t *testing.T) {
+func TestHideAllConversationsWhenThereIsNone(t *testing.T) {
 	t.Parallel()
 	e := newCmsgEnv(t)
-	if e.c.HideAllConversations(e.ctx) == nil {
-		t.Error("no error, the issue looks fixed")
-	}
+	e.must(e.c.HideAllConversations(e.ctx))
 }
 
 func TestSetConversationDraft(t *testing.T) {

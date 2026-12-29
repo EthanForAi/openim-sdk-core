@@ -64,6 +64,10 @@ func (c *Conversation) markConversationMessageAsRead(ctx context.Context, conver
 	if err != nil {
 		return err
 	}
+	if maxSeq == 0 {
+		// No message is stored yet, the unread count was computed from the newest seq on the server.
+		maxSeq = c.maxSeqRecorder.Get(conversationID)
+	}
 	switch conversation.ConversationType {
 	case constant.SingleChatType:
 		msgs, err := c.db.GetUnreadMessage(ctx, conversationID)

@@ -195,17 +195,17 @@ func (d *DataBase) GetMessageList(ctx context.Context, conversationID string, co
 	defer d.mRWMutex.RUnlock()
 	var condition, timeOrder, timeSymbol string
 	if isReverse {
-		timeOrder = "send_time ASC,seq ASC"
+		timeOrder = "send_time ASC,seq ASC,client_msg_id ASC"
 		timeSymbol = ">"
 	} else {
-		timeOrder = "send_time DESC,seq DESC"
+		timeOrder = "send_time DESC,seq DESC,client_msg_id DESC"
 		timeSymbol = "<"
 	}
 	if startTime > 0 {
 		condition = "send_time " + timeSymbol + " ? " +
-			"OR (send_time = ? AND (seq " + timeSymbol + " ? OR (seq = 0 AND client_msg_id != ?)))"
+			"OR (send_time = ? AND (seq " + timeSymbol + " ? OR (seq = ? AND client_msg_id " + timeSymbol + " ?)))"
 		err = errs.WrapMsg(d.chatLogTable(ctx, conversationID).
-			Where(condition, startTime, startTime, startSeq, startClientMsgID).
+			Where(condition, startTime, startTime, startSeq, startSeq, startClientMsgID).
 			Order(timeOrder).Offset(0).Limit(count).Find(&result).Error, "GetMessageList failed")
 		if err != nil {
 			return nil, err
@@ -280,14 +280,14 @@ func (d *DataBase) SearchMessageByKeyword(ctx context.Context, contentType []int
 			orConditions := make([]string, len(keywordList))
 			args := make([]any, len(keywordList))
 			for i, keyword := range keywordList {
-				orConditions[i] = "content LIKE ?"
-				args[i] = "%" + keyword + "%"
+				orConditions[i] = "content LIKE ? ESCAPE '\\'"
+				args[i] = likePattern(keyword)
 			}
 			query = query.Where("("+strings.Join(orConditions, " OR ")+")", args...)
 		} else {
 			// Use AND logic for other keywordListMatchType
 			for _, keyword := range keywordList {
-				query = query.Where("content LIKE ?", "%"+keyword+"%")
+				query = query.Where("content LIKE ? ESCAPE '\\'", likePattern(keyword))
 			}
 		}
 	}
@@ -320,14 +320,14 @@ func (d *DataBase) SearchMessageByContentTypeAndKeyword(ctx context.Context, con
 			orConditions := make([]string, len(keywordList))
 			args := make([]any, len(keywordList))
 			for i, keyword := range keywordList {
-				orConditions[i] = "content LIKE ?"
-				args[i] = "%" + keyword + "%"
+				orConditions[i] = "content LIKE ? ESCAPE '\\'"
+				args[i] = likePattern(keyword)
 			}
 			query = query.Where("("+strings.Join(orConditions, " OR ")+")", args...)
 		} else {
 			// Use AND logic for other keywordListMatchType
 			for _, keyword := range keywordList {
-				query = query.Where("content LIKE ?", "%"+keyword+"%")
+				query = query.Where("content LIKE ? ESCAPE '\\'", likePattern(keyword))
 			}
 		}
 	}
@@ -466,6 +466,9 @@ func (d *DataBase) GetConversationPeerNormalMsgSeq(ctx context.Context, conversa
 	d.mRWMutex.RLock()
 	defer d.mRWMutex.RUnlock()
 	var seq int64
+	if tableName, _, _ := d.chatLogNames(conversationID); !d.tableChecker.HasTable(tableName) {
+		return 0, nil
+	}
 	err := d.chatLogTable(ctx, conversationID).Select("IFNULL(max(seq),0)").Where("send_id != ?", d.loginUserID).Find(&seq).Error
 	return seq, errs.WrapMsg(err, "GetConversationPeerNormalMsgSeq")
 }

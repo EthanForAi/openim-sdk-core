@@ -20,6 +20,7 @@ package db
 import (
 	"context"
 	"errors"
+	"net/url"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -136,6 +137,11 @@ func (d *DataBase) initDB(ctx context.Context, logLevel int) error {
 		return err
 	}
 	log.ZInfo(ctx, "sqlite", "path", dbFileName)
+	dsn := dbFileName
+	if strings.Contains(d.loginUserID, "?") {
+		// The driver cuts a plain path at "?", so such users would share one file.
+		dsn = "file:" + (&url.URL{Path: dbFileName}).EscapedPath()
+	}
 	// slowThreshold := 500
 	// sqlLogger := log.NewSqlLogger(logger.LogLevel(sdk_struct.ServerConf.LogLevel), true, time.Duration(slowThreshold)*time.Millisecond)
 	if logLevel > 5 {
@@ -146,7 +152,7 @@ func (d *DataBase) initDB(ctx context.Context, logLevel int) error {
 	var (
 		db *gorm.DB
 	)
-	db, err = gorm.Open(sqlite.Open(dbFileName), &gorm.Config{Logger: log.NewSqlLogger(zLogLevel, false, time.Millisecond*200)})
+	db, err = gorm.Open(sqlite.Open(dsn), &gorm.Config{Logger: log.NewSqlLogger(zLogLevel, false, time.Millisecond*200)})
 	if err != nil {
 		return errs.WrapMsg(err, "open db failed "+dbFileName)
 	}
@@ -230,7 +236,8 @@ func (d *DataBase) versionDataMigrate(ctx context.Context) error {
 		return nil
 	}
 
-	return nil
+	// The version did not change in every release that added an index.
+	return d.ensureConversationIndexes(ctx)
 }
 
 func (d *DataBase) ensureConversationIndexes(ctx context.Context) error {

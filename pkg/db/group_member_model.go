@@ -185,11 +185,11 @@ func (d *DataBase) SearchGroupMembersDB(ctx context.Context, keyword string, gro
 	query := d.conn.WithContext(ctx)
 
 	if isSearchUserID && isSearchMemberNickname {
-		query = query.Where("user_id LIKE ? OR nickname LIKE ?", "%"+keyword+"%", "%"+keyword+"%")
+		query = query.Where("user_id LIKE ? ESCAPE '\\' OR nickname LIKE ? ESCAPE '\\'", likePattern(keyword), likePattern(keyword))
 	} else if isSearchUserID {
-		query = query.Where("user_id LIKE ?", "%"+keyword+"%")
+		query = query.Where("user_id LIKE ? ESCAPE '\\'", likePattern(keyword))
 	} else if isSearchMemberNickname {
-		query = query.Where("nickname LIKE ?", "%"+keyword+"%")
+		query = query.Where("nickname LIKE ? ESCAPE '\\'", likePattern(keyword))
 	}
 
 	if groupID != "" {

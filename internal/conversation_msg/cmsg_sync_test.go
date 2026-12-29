@@ -321,18 +321,24 @@ func TestReinstall(t *testing.T) {
 	cmsgEq(t, "group nickname", e.message(cmsgGroup, "m1").SenderNickname, "OtherInGroup")
 }
 
-// KNOWN ISSUE, current behavior. The preview of a conversation must not depend on others. One
-// conversation that is not stored stops the update, so the ones after it stay hidden.
-func TestKnownIssue_ReinstallStopsAtAnUnknownConversation(t *testing.T) {
+func TestReinstallShowsConversationsNextToAnUnknownOne(t *testing.T) {
 	t.Parallel()
 	e := newCmsgEnv(t)
-	e.seedConv(cmsgSingle, func(lc *model_struct.LocalConversation) { lc.LatestMsg, lc.LatestMsgSendTime = "", 0 })
-	err := e.db.BatchUpdateConversationList(e.ctx, []*model_struct.LocalConversation{{ConversationID: "unknown", LatestMsgSendTime: 5},
-		{ConversationID: cmsgSingle, LatestMsgSendTime: 5}})
-	if err == nil {
-		t.Error("no error, the issue looks fixed")
+	msgs := map[string]*sdkws.PullMsgs{}
+	for i := 0; i < 8; i++ {
+		peer := fmt.Sprintf("u%d", i)
+		id := "si_" + peer + "_" + cmsgSelf
+		msgs[id] = &sdkws.PullMsgs{Msgs: []*sdkws.MsgData{cmsgData(id, peer, 1)}}
+		if i%2 == 0 {
+			e.seedConv(id, func(lc *model_struct.LocalConversation) {
+				lc.UserID, lc.LatestMsg, lc.LatestMsgSendTime = peer, "", 0
+			})
+		}
 	}
-	cmsgEq(t, "time", e.conv(cmsgSingle).LatestMsgSendTime, int64(0))
+	e.reinstall(8, msgs)
+	for i := 0; i < 8; i += 2 {
+		cmsgEq(t, "time", e.conv(fmt.Sprintf("si_u%d_%s", i, cmsgSelf)).LatestMsgSendTime, cmsgTime(1))
+	}
 }
 
 // KNOWN ISSUE, current behavior. Attached info such as the private chat setting must survive a

@@ -1,6 +1,7 @@
 package conversation_msg
 
 import (
+	"encoding/json"
 	"fmt"
 	"sort"
 	"strings"
@@ -110,20 +111,35 @@ func TestMarkAllConversationsAsRead(t *testing.T) {
 	cmsgEq(t, "requests without unread messages", len(e.api.bodies(cmsgReadRoute)), 2)
 }
 
-// KNOWN ISSUE, current behavior. A conversation whose message table does not exist yet, for example
-// one synced from the server with an unread number, must be cleared. The query fails, and marking all
-// conversations stops there, so the ones after it stay unread.
-func TestKnownIssue_ConversationWithoutMessagesCannotBeRead(t *testing.T) {
+// A conversation synced from the server has an unread number before its message table exists.
+func TestMarkConversationWithoutStoredMessagesAsRead(t *testing.T) {
 	t.Parallel()
+	for _, id := range []string{cmsgSingle, cmsgGroup} {
+		for _, serverSeq := range []int64{0, 7} {
+			e := newCmsgEnv(t)
+			e.seedConv(id, func(lc *model_struct.LocalConversation) { lc.UnreadCount = 5 })
+			e.c.maxSeqRecorder.Set(id, serverSeq)
+			e.must(e.c.MarkConversationMessageAsRead(e.ctx, id))
+			cmsgEq(t, "unread", e.conv(id).UnreadCount, int32(0))
+			want := "[]"
+			if serverSeq > 0 {
+				want = fmt.Sprintf("[%d]", serverSeq)
+			}
+			var seqs []any
+			for _, b := range e.api.bodies(cmsgReadRoute) {
+				var req struct{ HasReadSeq int64 }
+				e.must(json.Unmarshal([]byte(b), &req))
+				seqs = append(seqs, req.HasReadSeq)
+			}
+			cmsgEq(t, "seq sent to the server", fmt.Sprint(seqs), want)
+		}
+	}
 	e := newCmsgEnv(t)
-	e.seedConv(cmsgSingle, func(lc *model_struct.LocalConversation) { lc.UnreadCount = 5 })
-	if e.c.MarkConversationMessageAsRead(e.ctx, cmsgSingle) == nil {
-		t.Error("no error, the issue looks fixed")
+	for _, id := range []string{cmsgSingle, cmsgGroup} {
+		e.seedConv(id, func(lc *model_struct.LocalConversation) { lc.UnreadCount = 5 })
 	}
-	if e.c.MarkAllConversationMessageAsRead(e.ctx) == nil {
-		t.Error("no error for all conversations, the issue looks fixed")
-	}
-	cmsgEq(t, "unread", e.conv(cmsgSingle).UnreadCount, int32(5))
+	e.must(e.c.MarkAllConversationMessageAsRead(e.ctx))
+	cmsgEq(t, "unread", e.conv(cmsgSingle).UnreadCount+e.conv(cmsgGroup).UnreadCount, int32(0))
 }
 
 func TestMarkMessagesAsRead(t *testing.T) {

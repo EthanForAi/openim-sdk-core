@@ -95,12 +95,12 @@ func (d *DataBase) GetAllGroupInfoByGroupIDOrGroupName(ctx context.Context, keyw
 
 	if isSearchGroupID {
 		if isSearchGroupName {
-			query = query.Where("group_id LIKE ? OR name LIKE ?", "%"+keyword+"%", "%"+keyword+"%")
+			query = query.Where("group_id LIKE ? ESCAPE '\\' OR name LIKE ? ESCAPE '\\'", likePattern(keyword), likePattern(keyword))
 		} else {
-			query = query.Where("group_id LIKE ?", "%"+keyword+"%")
+			query = query.Where("group_id LIKE ? ESCAPE '\\'", likePattern(keyword))
 		}
 	} else {
-		query = query.Where("name LIKE ?", "%"+keyword+"%")
+		query = query.Where("name LIKE ? ESCAPE '\\'", likePattern(keyword))
 	}
 
 	err := query.Order("create_time DESC").Find(&groupList).Error
