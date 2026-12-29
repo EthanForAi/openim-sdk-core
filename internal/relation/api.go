@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 
-	"github.com/openimsdk/openim-sdk-core/v3/pkg/utils"
 	"github.com/openimsdk/protocol/relation"
 	"github.com/openimsdk/tools/errs"
 	"github.com/openimsdk/tools/utils/datautil"
@@ -77,7 +76,7 @@ func (r *Relation) AddFriend(ctx context.Context, req *relation.ApplyToAddFriend
 }
 
 func (r *Relation) GetFriendApplicationListAsRecipient(ctx context.Context, req *sdk.GetFriendApplicationListAsRecipientReq) ([]*model_struct.LocalFriendRequest, error) {
-	friendRequests, err := r.getRecvFriendApplicationList(ctx, req.HandleResults, utils.GetPageNumber(req.Offset, req.Count), req.Count)
+	friendRequests, err := r.getRecvFriendApplicationList(ctx, req.HandleResults, req.Offset, req.Count)
 	if err != nil {
 		return nil, err
 	}
@@ -85,7 +84,7 @@ func (r *Relation) GetFriendApplicationListAsRecipient(ctx context.Context, req 
 }
 
 func (r *Relation) GetFriendApplicationListAsApplicant(ctx context.Context, req *sdk.GetFriendApplicationListAsApplicantReq) ([]*model_struct.LocalFriendRequest, error) {
-	friendRequests, err := r.getSelfFriendApplicationList(ctx, utils.GetPageNumber(req.Offset, req.Count), req.Count)
+	friendRequests, err := r.getSelfFriendApplicationList(ctx, req.Offset, req.Count)
 	if err != nil {
 		return nil, err
 	}
@@ -229,23 +228,20 @@ func (r *Relation) getFriendListPage(ctx context.Context, offset, count int32, f
 	if (!filterBlack) || len(localBlackList) == 0 {
 		return dataFetcher.FetchWithPagination(ctx, int(offset), int(count))
 	}
-	localFriendList, err := dataFetcher.FetchWithPagination(ctx, int(offset), int(count*2))
+	if offset < 0 || count < 0 {
+		return nil, sdkerrs.ErrArgs.WrapMsg("offset and count must not be negative")
+	}
+	versionInfo, err := r.db.GetVersionSync(ctx, r.friendListTableName(), r.loginUserID)
 	if err != nil {
 		return nil, err
 	}
-	blackUserIDs := datautil.SliceSetAny(localBlackList, func(e *model_struct.LocalBlack) string {
+	// The page is cut from the filtered list, otherwise pages overlap or end early.
+	friendIDs := datautil.SliceSub(versionInfo.UIDList, datautil.Slice(localBlackList, func(e *model_struct.LocalBlack) string {
 		return e.BlockUserID
-	})
-	res := localFriendList[:0]
-	for _, friend := range localFriendList {
-		if _, ok := blackUserIDs[friend.FriendUserID]; !ok {
-			res = append(res, friend)
-		}
-		if len(res) == int(count) {
-			break
-		}
-	}
-	return res, nil
+	}))
+	start := min(int(offset), len(friendIDs))
+	end := start + min(int(count), len(friendIDs)-start)
+	return dataFetcher.FetchMissingAndFillLocal(ctx, friendIDs[start:end])
 }
 
 func (r *Relation) SearchFriends(ctx context.Context, param *sdk.SearchFriendsParam) ([]*sdk.SearchFriendItem, error) {

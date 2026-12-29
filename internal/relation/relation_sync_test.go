@@ -116,17 +116,14 @@ func TestFriendSync_ServerVersionReset(t *testing.T) {
 	f.wantVersion("f2/1", "carol")
 }
 
-// KNOWN ISSUE, current behavior. See TestKnownIssue_FullSyncToEmptyKeepsOldIDs in pkg/syncer. After a full
-// sync without friends the old IDs stay in the version record, so the paged friend list asks the server for
-// people who are no friends any more. The ID list should be empty.
-func TestKnownIssue_FullSyncToNoFriendsKeepsOldIDs(t *testing.T) {
+func TestFriendSync_FullSyncToNoFriendsClearsTheIDs(t *testing.T) {
 	f := newRelFixture(t)
 	f.seedFriends(relFriend("alice"))
 	f.allFriends()
 	f.friendsResp(&relation.GetIncrementalFriendsResp{VersionID: "f2", Version: 1, Full: true})
 	f.must(f.r.IncrSyncFriends(f.ctx))
 	f.equal("stored", f.storedFriends(), []string{})
-	f.wantVersion("f2/1", "alice")
+	f.wantVersion("f2/1")
 }
 
 func TestFriendSync_ErrorsKeepTheVersion(t *testing.T) {
@@ -331,10 +328,8 @@ func TestNotification_BadContent(t *testing.T) {
 	f.equal("requests", f.api.routes(), []string(nil))
 }
 
-// KNOWN ISSUE, current behavior. These notifications are not checked for missing data and panic, while the
-// approved, deleted and remark ones are. A panic ends the goroutine that handles messages until the next
-// login. They should be ignored or return an error.
-func TestKnownIssue_IncompleteNotificationPanics(t *testing.T) {
+// A panic would end the goroutine that handles messages until the next login.
+func TestNotification_IncompleteContentIsIgnored(t *testing.T) {
 	tests := []struct {
 		name        string
 		contentType int32
@@ -349,21 +344,16 @@ func TestKnownIssue_IncompleteNotificationPanics(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			f := newRelFixture(t)
-			defer func() {
-				if recover() == nil {
-					t.Fatal("no panic: the content is checked now, update this test")
-				}
-			}()
-			_ = f.notify(tt.contentType, tt.tips)
+			f.must(f.notify(tt.contentType, tt.tips))
+			f.equal("callbacks", f.events(), []string(nil))
+			f.equal("requests", f.api.routes(), []string(nil))
 		})
 	}
 }
 
-// KNOWN ISSUE, current behavior. The black list is read page by page without a version. When somebody is
-// blocked on another device between two pages, the last person of the first page is sent again. Sync does not
-// skip repeated entries, inserts the person twice and stops with an error, so the rest of the list is
-// missing until the next sync. Repeated entries should be ignored.
-func TestKnownIssue_ShiftedBlackListPageStopsTheSync(t *testing.T) {
+// The black list is read page by page without a version. When somebody is blocked on another device between
+// two pages, the last person of the first page is sent again. The new entry itself comes with the next sync.
+func TestBlackSync_ShiftedPageDoesNotStopTheSync(t *testing.T) {
 	f := newRelFixture(t)
 	relHandle(f.api, api.GetBlackList, func(req *relation.GetPaginationBlacksReq) *relation.GetPaginationBlacksResp {
 		var all []*sdkws.BlackInfo
@@ -375,10 +365,8 @@ func TestKnownIssue_ShiftedBlackListPageStopsTheSync(t *testing.T) {
 		}
 		return &relation.GetPaginationBlacksResp{Blacks: relPage(all, req.Pagination)}
 	})
-	if err := f.r.SyncAllBlackList(f.ctx); err == nil {
-		t.Fatal("no error: repeated entries are ignored now, update this test")
-	}
-	f.equal("stored of 203", len(f.storedBlacks()), 200)
+	f.must(f.r.SyncAllBlackList(f.ctx))
+	f.equal("stored of 203", len(f.storedBlacks()), 202)
 }
 
 func TestFriendSync_DatabaseFailureIsReturned(t *testing.T) {

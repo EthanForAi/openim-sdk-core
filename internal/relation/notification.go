@@ -26,7 +26,9 @@ func (r *Relation) doNotification(ctx context.Context, msg *sdkws.MsgData) error
 		if err := utils.UnmarshalNotificationElem(msg.Content, &tips); err != nil {
 			return err
 		}
-		r.friendshipListener.OnFriendApplicationAdded(*ServerFriendRequestToLocalFriendRequest(tips.Request))
+		if tips.Request != nil {
+			r.friendshipListener.OnFriendApplicationAdded(*ServerFriendRequestToLocalFriendRequest(tips.Request))
+		}
 	case constant.FriendApplicationApprovedNotification:
 		var tips sdkws.FriendApplicationApprovedTips
 		err := utils.UnmarshalNotificationElem(msg.Content, &tips)
@@ -42,7 +44,9 @@ func (r *Relation) doNotification(ctx context.Context, msg *sdkws.MsgData) error
 		if err := utils.UnmarshalNotificationElem(msg.Content, &tips); err != nil {
 			return err
 		}
-		r.friendshipListener.OnFriendApplicationRejected(*ServerFriendRequestToLocalFriendRequest(tips.Request))
+		if tips.Request != nil {
+			r.friendshipListener.OnFriendApplicationRejected(*ServerFriendRequestToLocalFriendRequest(tips.Request))
+		}
 	case constant.FriendAddedNotification:
 		var tips sdkws.FriendAddedTips
 		if err := utils.UnmarshalNotificationElem(msg.Content, &tips); err != nil {
@@ -88,7 +92,7 @@ func (r *Relation) doNotification(ctx context.Context, msg *sdkws.MsgData) error
 		if err := utils.UnmarshalNotificationElem(msg.Content, &tips); err != nil {
 			return err
 		}
-		if tips.FromToUserID.FromUserID == r.loginUserID {
+		if tips.FromToUserID.GetFromUserID() == r.loginUserID {
 			return r.SyncAllBlackList(ctx)
 		}
 	case constant.BlackDeletedNotification:
@@ -96,7 +100,7 @@ func (r *Relation) doNotification(ctx context.Context, msg *sdkws.MsgData) error
 		if err := utils.UnmarshalNotificationElem(msg.Content, &tips); err != nil {
 			return err
 		}
-		if tips.FromToUserID.FromUserID == r.loginUserID {
+		if tips.FromToUserID.GetFromUserID() == r.loginUserID {
 			return r.SyncAllBlackList(ctx)
 		}
 	case constant.FriendsInfoUpdateNotification:
@@ -104,7 +108,7 @@ func (r *Relation) doNotification(ctx context.Context, msg *sdkws.MsgData) error
 		if err := utils.UnmarshalNotificationElem(msg.Content, &tips); err != nil {
 			return err
 		}
-		if tips.FromToUserID.ToUserID == r.loginUserID {
+		if tips.FromToUserID.GetToUserID() == r.loginUserID {
 			return r.IncrSyncFriends(ctx)
 		}
 	default:

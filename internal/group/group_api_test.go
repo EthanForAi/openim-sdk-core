@@ -2,6 +2,7 @@ package group
 
 import (
 	"context"
+	"fmt"
 	"math"
 	"testing"
 
@@ -286,15 +287,24 @@ func TestGroupApplications_PagesAndFilters(t *testing.T) {
 	}
 }
 
-// KNOWN ISSUE, current behavior. offset is turned into a page number, so an offset that is not a multiple
-// of count is rounded down and the app gets rows it already has. It should return the rows from offset on.
-func TestKnownIssue_UnalignedApplicationOffsetIsRoundedDown(t *testing.T) {
+func TestGroupApplications_UnalignedOffsetStartsAtTheOffset(t *testing.T) {
 	f := newGrpFixture(t)
-	grpReply(f.api, api.GetRecvGroupApplicationList, &group.GetGroupApplicationListResp{})
-	_, err := f.g.GetGroupApplicationListAsRecipient(f.ctx, &sdk_params_callback.GetGroupApplicationListAsRecipientReq{Offset: 5, Count: 10})
+	var all []*sdkws.GroupRequest
+	for i := 0; i < 13; i++ {
+		all = append(all, &sdkws.GroupRequest{UserInfo: &sdkws.PublicUserInfo{UserID: "carol"}, GroupInfo: grpInfo("g1"), ReqMsg: fmt.Sprint(i)})
+	}
+	grpHandle(f.api, api.GetRecvGroupApplicationList, func(req *group.GetGroupApplicationListReq) *group.GetGroupApplicationListResp {
+		return &group.GetGroupApplicationListResp{GroupRequests: grpPage(all, req.Pagination)}
+	})
+	grpHandle(f.api, api.GetSendGroupApplicationList, func(req *group.GetUserReqApplicationListReq) *group.GetUserReqApplicationListResp {
+		return &group.GetUserReqApplicationListResp{GroupRequests: grpPage(all, req.Pagination)}
+	})
+	recv, err := f.g.GetGroupApplicationListAsRecipient(f.ctx, &sdk_params_callback.GetGroupApplicationListAsRecipientReq{Offset: 5, Count: 10})
 	f.must(err)
-	p := grpSent(f.api, api.GetRecvGroupApplicationList).Pagination
-	f.equal("page", []int32{p.PageNumber, p.ShowNumber}, []int32{1, 10})
+	sent, err := f.g.GetGroupApplicationListAsApplicant(f.ctx, &sdk_params_callback.GetGroupApplicationListAsApplicantReq{Offset: 2, Count: 10})
+	f.must(err)
+	f.equal("received", []any{len(recv), recv[0].ReqMsg}, []any{8, "5"})
+	f.equal("sent", []any{len(sent), sent[0].ReqMsg, sent[9].ReqMsg}, []any{10, "2", "11"})
 }
 
 func TestGroupApplicationUnhandledCount(t *testing.T) {

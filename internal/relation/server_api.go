@@ -12,29 +12,14 @@ func (r *Relation) getDesignatedFriendsApply(ctx context.Context, req *relation.
 	return api.ExtractField(ctx, api.GetDesignatedFriendsApply.Invoke, req, (*relation.GetDesignatedFriendsApplyResp).GetFriendRequests)
 }
 
-func (r *Relation) getSelfFriendApplicationList(ctx context.Context, pageNumber, showNumber int32) ([]*sdkws.FriendRequest, error) {
-	req := &relation.GetPaginationFriendsApplyFromReq{UserID: r.loginUserID, Pagination: &sdkws.RequestPagination{PageNumber: pageNumber, ShowNumber: showNumber}}
-	if showNumber <= 0 {
-		return api.Page(ctx, req, api.GetSelfFriendApplicationList.Invoke, (*relation.GetPaginationFriendsApplyFromResp).GetFriendRequests)
-	}
-	resp, err := api.GetSelfFriendApplicationList.Invoke(ctx, req)
-	if err != nil {
-		return nil, err
-	}
-	return resp.GetFriendRequests(), nil
+func (r *Relation) getSelfFriendApplicationList(ctx context.Context, offset, count int32) ([]*sdkws.FriendRequest, error) {
+	req := &relation.GetPaginationFriendsApplyFromReq{UserID: r.loginUserID, Pagination: &sdkws.RequestPagination{}}
+	return api.PageFrom(ctx, req, offset, count, api.GetSelfFriendApplicationList.Invoke, (*relation.GetPaginationFriendsApplyFromResp).GetFriendRequests)
 }
 
-func (r *Relation) getRecvFriendApplicationList(ctx context.Context, handleResults []int32, pageNumber, showNumber int32) ([]*sdkws.FriendRequest, error) {
-	req := &relation.GetPaginationFriendsApplyToReq{UserID: r.loginUserID, Pagination: &sdkws.RequestPagination{PageNumber: pageNumber, ShowNumber: showNumber},
-		HandleResults: handleResults}
-	if showNumber <= 0 {
-		return api.Page(ctx, req, api.GetRecvFriendApplicationList.Invoke, (*relation.GetPaginationFriendsApplyToResp).GetFriendRequests)
-	}
-	resp, err := api.GetRecvFriendApplicationList.Invoke(ctx, req)
-	if err != nil {
-		return nil, err
-	}
-	return resp.GetFriendRequests(), nil
+func (r *Relation) getRecvFriendApplicationList(ctx context.Context, handleResults []int32, offset, count int32) ([]*sdkws.FriendRequest, error) {
+	req := &relation.GetPaginationFriendsApplyToReq{UserID: r.loginUserID, Pagination: &sdkws.RequestPagination{}, HandleResults: handleResults}
+	return api.PageFrom(ctx, req, offset, count, api.GetRecvFriendApplicationList.Invoke, (*relation.GetPaginationFriendsApplyToResp).GetFriendRequests)
 }
 
 func (r *Relation) getBlackList(ctx context.Context) ([]*sdkws.BlackInfo, error) {

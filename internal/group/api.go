@@ -19,7 +19,6 @@ import (
 	"errors"
 	"time"
 
-	"github.com/openimsdk/openim-sdk-core/v3/pkg/utils"
 	"github.com/openimsdk/tools/errs"
 	"gorm.io/gorm"
 
@@ -497,7 +496,7 @@ func (g *Group) GetGroupMemberList(ctx context.Context, groupID string, filter, 
 }
 
 func (g *Group) GetGroupApplicationListAsRecipient(ctx context.Context, req *sdk_params_callback.GetGroupApplicationListAsRecipientReq) ([]*model_struct.LocalGroupRequest, error) {
-	groupRequests, err := g.getServerAdminGroupApplicationList(ctx, req.GroupIDs, req.HandleResults, utils.GetPageNumber(req.Offset, req.Count), req.Count)
+	groupRequests, err := g.getServerAdminGroupApplicationList(ctx, req.GroupIDs, req.HandleResults, req.Offset, req.Count)
 	if err != nil {
 		return nil, err
 	}
@@ -505,7 +504,7 @@ func (g *Group) GetGroupApplicationListAsRecipient(ctx context.Context, req *sdk
 }
 
 func (g *Group) GetGroupApplicationListAsApplicant(ctx context.Context, req *sdk_params_callback.GetGroupApplicationListAsApplicantReq) ([]*model_struct.LocalGroupRequest, error) {
-	groupRequests, err := g.getServerSelfGroupApplication(ctx, req.GroupIDs, req.HandleResults, utils.GetPageNumber(req.Offset, req.Count), req.Count)
+	groupRequests, err := g.getServerSelfGroupApplication(ctx, req.GroupIDs, req.HandleResults, req.Offset, req.Count)
 	if err != nil {
 		return nil, err
 	}
