@@ -53,6 +53,10 @@ func (m *UserCache[K, V]) BatchFetch(ctx context.Context, keys []K) (map[K]V, er
 	if err != nil {
 		return nil, err
 	}
+	// Unknown users are left out, it is only an error if nobody was found.
+	if len(res) == 0 && len(writeData) == 0 && len(queryKeys) > 0 && m.queryFunc != nil {
+		return nil, sdkerrs.ErrUserIDNotFound.WrapMsg("fetch data not found", "keys", keys)
+	}
 
 	for i, data := range writeData {
 		res[m.getKeyFunc(data)] = writeData[i]
@@ -103,9 +107,6 @@ func (m *UserCache[K, V]) batchFetch(ctx context.Context, keys []K) ([]V, error)
 		queryData, err := m.queryFunc(ctx, queryKeys)
 		if err != nil {
 			return nil, err
-		}
-		if len(queryData) == 0 {
-			return writeData, sdkerrs.ErrUserIDNotFound.WrapMsg("fetch data not found", "keys", keys)
 		}
 		writeData = append(writeData, queryData...)
 	}

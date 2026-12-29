@@ -57,23 +57,21 @@ func (c *clientConfig) getServerUserConfig(ctx context.Context) (*ClientConfig, 
 func (c *clientConfig) asyncGetConfig(ctx context.Context, curr *currentClientConfig) {
 	ctx, cancel := context.WithTimeout(ctx, time.Second*10)
 	defer cancel()
-	for {
-		configs, err := c.getServerUserConfig(ctx)
-		if c.config.Load() != curr {
-			log.ZDebug(ctx, "get config end, but call clear config", "config", configs, "error", err)
-			continue
-		}
-		if err != nil {
-			curr.err = err
-			close(curr.wait)
-			log.ZWarn(ctx, "get config failed", err)
-			return
-		}
-		curr.config = configs
-		close(curr.wait)
-		log.ZDebug(ctx, "get config success", "config", configs)
+	defer close(curr.wait)
+	configs, err := c.getServerUserConfig(ctx)
+	if c.config.Load() != curr {
+		// Without a result the waiters ask for the new config.
+		log.ZDebug(ctx, "get config end, but call clear config", "config", configs, "error", err)
 		return
 	}
+	if err != nil {
+		curr.err = err
+		c.config.CompareAndSwap(curr, nil) // the next call asks again
+		log.ZWarn(ctx, "get config failed", err)
+		return
+	}
+	curr.config = configs
+	log.ZDebug(ctx, "get config success", "config", configs)
 }
 
 func (c *clientConfig) getCurrConfig(ctx context.Context) (*currentClientConfig, error) {
@@ -101,17 +99,21 @@ func (c *clientConfig) ClearConfig() {
 }
 
 func (c *clientConfig) GetConfig(ctx context.Context) (*ClientConfig, error) {
-	curr, err := c.getCurrConfig(ctx)
-	if err != nil {
-		return nil, err
-	}
-	select {
-	case <-ctx.Done():
-		return nil, context.Cause(ctx)
-	case <-curr.wait:
-		if curr.err != nil {
-			return nil, curr.err
+	for {
+		curr, err := c.getCurrConfig(ctx)
+		if err != nil {
+			return nil, err
 		}
-		return curr.config, nil
+		select {
+		case <-ctx.Done():
+			return nil, context.Cause(ctx)
+		case <-curr.wait:
+			if curr.err != nil {
+				return nil, curr.err
+			}
+			if curr.config != nil {
+				return curr.config, nil
+			}
+		}
 	}
 }

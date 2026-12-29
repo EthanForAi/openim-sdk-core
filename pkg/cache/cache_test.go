@@ -239,13 +239,16 @@ func TestKnownIssue_BatchFetchAsksForAllKeysOncePerMissingKey(t *testing.T) {
 	check(t, "queried keys", s.srvCalls, [][]string{{"cached", "a", "b", "cached", "a", "b"}})
 }
 
-// KNOWN ISSUE, current behavior. When the server knows none of the users that are missing locally, the whole batch
-// fails and the users that were found are thrown away. If it knows at least one, the unknown ones are just left out.
-// Right behavior: return the users that were found in both cases.
-func TestKnownIssue_OneUnknownUserFailsTheWholeBatch(t *testing.T) {
+func TestUserCache_UnknownUsersAreLeftOut(t *testing.T) {
 	s := &userSource{db: map[string]string{"local": "L"}, server: map[string]string{"remote": "R"}}
 	got, err := s.cache().BatchFetch(context.Background(), []string{"local", "deleted"})
-	if !isUserNotFound(err) || got != nil {
+	if err != nil || len(got) != 1 || got["local"].Name != "L" {
+		t.Fatalf("got %v, %v", got, err)
+	}
+	c := s.cache()
+	c.Store("cached", cachedUser{"cached", "C"})
+	got, err = c.BatchFetch(context.Background(), []string{"cached", "deleted"})
+	if err != nil || len(got) != 1 || got["cached"].Name != "C" {
 		t.Fatalf("got %v, %v", got, err)
 	}
 	got, err = s.cache().BatchFetch(context.Background(), []string{"local", "remote", "deleted"})
