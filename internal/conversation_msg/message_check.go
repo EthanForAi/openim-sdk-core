@@ -226,7 +226,7 @@ func (c *Conversation) fetchAndMergeMissingMessages(ctx context.Context, convers
 	}
 	err := c.SendReqWaitResp(ctx, &getSeqMessageReq, constant.PullMsgBySeqList, &getSeqMessageResp)
 	if err != nil {
-		errHandle(seqList, list, err, messageListCallback)
+		errHandle(seqList, isReverse, list, err, messageListCallback)
 		log.ZWarn(ctx, "pull SendReqWaitResp failed", err, "req")
 	} else {
 		log.ZDebug(ctx, "syncMsgFromServerSplit pull msg", "resp", getSeqMessageResp)
@@ -301,20 +301,17 @@ func (c *Conversation) setConversationMinSeq(ctx context.Context, isReverse bool
 		log.ZWarn(ctx, "Failed to update conversation", err)
 	}
 }
-func errHandle(seqList []int64, list *[]*model_struct.LocalChatLog, err error, messageListCallback *sdk.GetAdvancedHistoryMessageListCallback) {
+
+// errHandle keeps only the messages of the page that come before the missing ones.
+func errHandle(seqList []int64, isReverse bool, list *[]*model_struct.LocalChatLog, err error, messageListCallback *sdk.GetAdvancedHistoryMessageListCallback) {
 	messageListCallback.ErrCode = 100
 	messageListCallback.ErrMsg = err.Error()
 	var result []*model_struct.LocalChatLog
-	needPullMaxSeq := seqList[len(seqList)-1]
 	for _, chatLog := range *list {
-		if chatLog.Seq == 0 || chatLog.Seq > needPullMaxSeq {
-			temp := chatLog
-			result = append(result, temp)
-		} else {
-			if chatLog.Seq <= needPullMaxSeq {
-				break
-			}
+		if chatLog.Seq != 0 && (isReverse && chatLog.Seq >= seqList[0] || !isReverse && chatLog.Seq <= seqList[len(seqList)-1]) {
+			break
 		}
+		result = append(result, chatLog)
 	}
 	*list = result
 }
