@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"reflect"
 	"testing"
+	"time"
 
 	"google.golang.org/protobuf/proto"
 
@@ -14,6 +15,7 @@ import (
 	"github.com/openimsdk/openim-sdk-core/v3/pkg/constant"
 	"github.com/openimsdk/openim-sdk-core/v3/pkg/db/db_interface"
 	"github.com/openimsdk/openim-sdk-core/v3/pkg/db/model_struct"
+	"github.com/openimsdk/openim-sdk-core/v3/pkg/sdkerrs"
 	"github.com/openimsdk/openim-sdk-core/v3/sdk_struct"
 	"github.com/openimsdk/protocol/sdkws"
 )
@@ -365,15 +367,97 @@ func TestReinstall_SkipsOldNotifications(t *testing.T) {
 	}
 }
 
-// KNOWN ISSUE, current behavior. A push is accepted when its last seq equals the synced seq plus the number of
-// messages. The seqs themselves are not compared, so a duplicate hides a gap: seq 11 is missing here, is never
-// pulled, and the synced seq moves past it. When this is fixed, expect a pull of 11 to 12.
-func TestKnownIssue_DuplicateInPushHidesGap(t *testing.T) {
+func TestPush_DuplicateDoesNotHideAGap(t *testing.T) {
 	f := newSyncFixture(t, map[string]int64{testConv: 10})
 	f.push(testConv, 12, 12)
-	assertEqual(t, "pulls", len(f.pulls), 0)
-	assertEqual(t, "delivered", f.delivered(constant.CmdNewMsgCome), map[string][]int64{testConv: {12, 12}})
+	assertEqual(t, "pulls", f.pulledRanges(), map[string][2]int64{testConv: {11, 12}})
+	assertEqual(t, "delivered", f.delivered(constant.CmdNewMsgCome), map[string][]int64{testConv: {11, 12}})
 	assertEqual(t, "synced seq", f.m.syncedMaxSeqs[testConv], int64(12))
+}
+
+func TestPush_OutOfOrderMessagesAreSorted(t *testing.T) {
+	f := newSyncFixture(t, map[string]int64{testConv: 10})
+	f.push(testConv, 13, 11, 12)
+	assertEqual(t, "delivered", f.delivered(constant.CmdNewMsgCome), map[string][]int64{testConv: {11, 12, 13}})
+	assertEqual(t, "pulls", len(f.pulls), 0)
+}
+
+func TestPush_SyncedMessagesInFrontOfNewOnesAreSkipped(t *testing.T) {
+	f := newSyncFixture(t, map[string]int64{testConv: 10})
+	f.push(testConv, 9, 10, 11)
+	assertEqual(t, "delivered", f.delivered(constant.CmdNewMsgCome), map[string][]int64{testConv: {11}})
+	assertEqual(t, "pulls", len(f.pulls), 0)
+}
+
+// The connection can break again right after it was made. What was sent in between is only found by syncing again.
+func TestReconnect_ShortlyAfterAnotherSyncsAgain(t *testing.T) {
+	f := newSyncFixture(t, map[string]int64{testConv: 10})
+	f.maxSeqs[testConv] = 10
+	f.m.handlePushMsgAndEvent(common.Cmd2Value{Cmd: constant.CmdConnSuccesss, Ctx: f.ctx})
+	f.maxSeqs[testConv] = 11
+	f.m.handlePushMsgAndEvent(common.Cmd2Value{Cmd: constant.CmdConnSuccesss, Ctx: f.ctx})
+	assertEqual(t, "synced seq", f.m.syncedMaxSeqs[testConv], int64(11))
+}
+
+func TestMsgSyncer_PanicDoesNotStopTheListener(t *testing.T) {
+	f := newSyncFixture(t, map[string]int64{testConv: 10})
+	f.m.PushMsgAndMaxSeqCh = make(chan common.Cmd2Value, 2)
+	ctx, cancel := context.WithCancel(f.ctx)
+	done := make(chan struct{})
+	go func() { defer close(done); f.m.DoListener(ctx) }()
+	f.m.PushMsgAndMaxSeqCh <- common.Cmd2Value{Cmd: constant.CmdPushMsg, Ctx: f.ctx, Value: "not a push"}
+	f.m.PushMsgAndMaxSeqCh <- common.Cmd2Value{Cmd: constant.CmdPushMsg, Ctx: f.ctx, Value: &sdkws.PushMessages{Msgs: map[string]*sdkws.PullMsgs{testConv: seqMsgs(11)}}}
+	select {
+	case c := <-f.queue:
+		assertEqual(t, "command", c.Cmd, constant.CmdNewMsgCome)
+	case <-time.After(2 * time.Second):
+		t.Error("the message after the panic was not delivered")
+	}
+	cancel()
+	<-done
+}
+
+func newIdleConn() (context.Context, context.CancelFunc, *LongConnMgr) {
+	ctx, cancel := context.WithCancel(ccontext.WithOperationID(context.Background(), "test"))
+	ctx = ccontext.WithInfo(ctx, &ccontext.GlobalConfig{UserID: testUser, IMConfig: &sdk_struct.IMConfig{}})
+	return ctx, cancel, NewLongConnMgr(ctx, nil, nil, nil)
+}
+
+func TestSendReqWaitResp_FullQueueRespectsTheDeadline(t *testing.T) {
+	ctx, cancel, conn := newIdleConn()
+	defer cancel()
+	for range cap(conn.send) {
+		conn.send <- Message{}
+	}
+	reqCtx, cancelReq := context.WithTimeout(ctx, 50*time.Millisecond)
+	defer cancelReq()
+	res := make(chan error, 1)
+	go func() {
+		res <- conn.SendReqWaitResp(reqCtx, &sdkws.GetMaxSeqReq{}, constant.GetNewestSeq, &sdkws.GetMaxSeqResp{})
+	}()
+	select {
+	case err := <-res:
+		if !sdkerrs.ErrCtxDeadline.Is(err) {
+			t.Fatalf("got %v, want %v", err, sdkerrs.ErrCtxDeadline)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("the request ignores its deadline")
+	}
+}
+
+func TestSendReqWaitResp_AfterLogoutReturnsAnError(t *testing.T) {
+	ctx, cancel, conn := newIdleConn()
+	cancel()
+	conn.writePump(ctx)
+	defer func() {
+		if r := recover(); r != nil {
+			t.Fatalf("a request after the logout panics: %v", r)
+		}
+	}()
+	err := conn.SendReqWaitResp(context.WithoutCancel(ctx), &sdkws.GetMaxSeqReq{}, constant.GetNewestSeq, &sdkws.GetMaxSeqResp{})
+	if !sdkerrs.ErrLoginOut.Is(err) {
+		t.Fatalf("got %v, want %v", err, sdkerrs.ErrLoginOut)
+	}
 }
 
 func TestSendReqWaitResp_ReportsServerError(t *testing.T) {
