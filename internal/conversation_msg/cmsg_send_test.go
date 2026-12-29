@@ -937,8 +937,9 @@ func TestSendQueue_LogoutAnswersTheWaitingMessages(t *testing.T) {
 	e := newCmsgEnv(t)
 	started, gate := make(chan struct{}, 1000), make(chan struct{})
 	var ran atomic.Int32
+	ctx, cancel := context.WithCancel(e.sendCtx(cmsgNewCallback()))
 	task := func() *sendTask {
-		return &sendTask{ctx: e.sendCtx(cmsgNewCallback()), msg: e.text("x"), exec: func(context.Context) (*sdk_struct.MsgStruct, error) {
+		return &sendTask{ctx: ctx, msg: e.text("x"), exec: func(context.Context) (*sdk_struct.MsgStruct, error) {
 			started <- struct{}{}
 			<-gate
 			ran.Add(1)
@@ -951,6 +952,7 @@ func TestSendQueue_LogoutAnswersTheWaitingMessages(t *testing.T) {
 		e.must(sender.submit(task()))
 	}
 	<-started
+	cancel() // the logout does this first
 	e.c.StopSending()
 	e.c.StopSending() // a second logout
 	close(gate)
