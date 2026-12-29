@@ -443,9 +443,7 @@ func TestKnownIssue_FullSyncKeepsMembersOfLeftGroups(t *testing.T) {
 	f.equal("found in the group that was left", len(found), 1)
 }
 
-// KNOWN ISSUE, current behavior. See TestKnownIssue_FullSyncToEmptyKeepsOldIDs in pkg/syncer. After a full
-// sync without groups the old group IDs stay in the version record. The group should not count as joined.
-func TestKnownIssue_LeftGroupStillCountsAsJoined(t *testing.T) {
+func TestJoinedGroupSync_FullSyncToNoGroupsMeansNotJoined(t *testing.T) {
 	f := newGrpFixture(t)
 	f.seedTeam()
 	f.allGroups()
@@ -454,5 +452,5 @@ func TestKnownIssue_LeftGroupStillCountsAsJoined(t *testing.T) {
 	f.equal("groups", f.storedGroups(), map[string]string{})
 	joined, err := f.g.IsJoinGroup(f.ctx, "g1")
 	f.must(err)
-	f.equal("joined", joined, true)
+	f.equal("joined", joined, false)
 }

@@ -57,7 +57,8 @@ func (d *DataBase) SetVersionSync(ctx context.Context, lv *model_struct.LocalVer
 		return errs.Wrap(err)
 	}
 
-	if updateErr := d.conn.WithContext(ctx).Model(&existing).Updates(lv).Error; updateErr != nil {
+	// Select all columns, otherwise an empty ID list and a zero version would be skipped.
+	if updateErr := d.conn.WithContext(ctx).Model(&existing).Select("*").Updates(lv).Error; updateErr != nil {
 		return errs.Wrap(updateErr)
 	}
 

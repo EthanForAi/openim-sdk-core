@@ -195,7 +195,7 @@ func (o *VersionSynchronizer[V, R]) CheckVersionSync() error {
 			lvs.UIDList = datautil.DeleteElems(lvs.UIDList, delIDs...)
 		}
 		if len(insert) > 0 {
-			lvs.UIDList = append(lvs.UIDList, datautil.Slice(insert, o.Key)...)
+			lvs.UIDList = append(lvs.UIDList, datautil.SliceSub(datautil.Slice(insert, o.Key), lvs.UIDList)...)
 			changes = append(changes, insert...)
 		}
 

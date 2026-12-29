@@ -148,17 +148,15 @@ func TestLocalDBVersionSync(t *testing.T) {
 	check("group", ldbUser, `g 9 []`)
 }
 
-// KNOWN ISSUE, current behavior. SetVersionSync skips nil lists and zero versions when the row exists. The full ID
-// list from the server can be nil once the last friend or group is gone; the removed IDs then stay in the local record.
-// Right behavior: the row is replaced by what the caller passes.
-func TestKnownIssue_LocalDBVersionSyncCannotBeResetToEmpty(t *testing.T) {
+// The full ID list from the server can be nil once the last friend or group is gone.
+func TestLocalDBVersionSyncCanBeResetToEmpty(t *testing.T) {
 	ctx := context.Background()
 	d := ldbNew(t)
 	ldbNoErr(t, d.SetVersionSync(ctx, &model_struct.LocalVersionSync{Table: "friend", EntityID: "e", VersionID: "a", Version: 5, UIDList: []string{"gone"}}))
 	ldbNoErr(t, d.SetVersionSync(ctx, &model_struct.LocalVersionSync{Table: "friend", EntityID: "e", VersionID: "b", Version: 0, UIDList: nil}))
 	v, err := d.GetVersionSync(ctx, "friend", "e")
 	ldbNoErr(t, err)
-	ldbEqual(t, "row", fmt.Sprint(v.VersionID, v.Version, v.UIDList), "b5 [gone]")
+	ldbEqual(t, "row", fmt.Sprint(v.VersionID, v.Version, v.UIDList), "b0 []")
 }
 
 // KNOWN ISSUE, current behavior. These methods exist, two of them in db_interface, but their tables are never created.
