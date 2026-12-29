@@ -38,6 +38,7 @@ type LocalChatLog struct {
 	IsReact              bool   ` json:"isReact,omitempty"`
 	IsExternalExtensions bool   ` json:"isExternalExtensions,omitempty"`
 	MsgFirstModifyTime   int64  ` json:"msgFirstModifyTime,omitempty"`
+	LocalEx              string ` json:"localEx,omitempty"`
 }
 type LocalConversation struct {
 	ConversationID        string ` json:"conversationID,omitempty"`
@@ -60,6 +61,10 @@ type LocalConversation struct {
 	UpdateUnreadCountTime int64  ` json:"updateUnreadCountTime,omitempty"`
 	AttachedInfo          string ` json:"attachedInfo,omitempty"`
 	Ex                    string ` json:"ex,omitempty"`
+	MaxSeq                int64  ` json:"maxSeq,omitempty"`
+	MinSeq                int64  ` json:"minSeq,omitempty"`
+	MsgDestructTime       int64  ` json:"msgDestructTime,omitempty"`
+	IsMsgDestruct         bool   ` json:"isMsgDestruct,omitempty"`
 }
 type LocalPartConversation struct {
 	RecvMsgOpt            int32  ` json:"recvMsgOpt"`
@@ -71,6 +76,8 @@ type LocalPartConversation struct {
 	BurnDuration          int32  ` json:"burnDuration,omitempty"`
 	AttachedInfo          string ` json:"attachedInfo"`
 	Ex                    string ` json:"ex"`
+	MsgDestructTime       int64  ` json:"msgDestructTime"`
+	IsMsgDestruct         bool   ` json:"isMsgDestruct"`
 }
 
 type LocalGroup struct {
@@ -111,30 +118,32 @@ type LocalFriendRequest struct {
 	AttachedInfo  string `json:"attachedInfo,omitempty"`
 }
 
+// LocalBlack is written completely, so that emptied fields are stored.
 type LocalBlack struct {
 	OwnerUserID    string `json:"ownerUserID,omitempty"`
 	BlockUserID    string `json:"blockUserID,omitempty"`
-	Nickname       string `json:"nickname,omitempty"`
-	FaceURL        string `json:"faceURL,omitempty"`
-	CreateTime     int64  `json:"createTime,omitempty"`
-	AddSource      int32  `json:"addSource,omitempty"`
-	OperatorUserID string `json:"operatorUserID,omitempty"`
-	Ex             string `json:"ex,omitempty"`
-	AttachedInfo   string `json:"attachedInfo,omitempty"`
+	Nickname       string `json:"nickname"`
+	FaceURL        string `json:"faceURL"`
+	CreateTime     int64  `json:"createTime"`
+	AddSource      int32  `json:"addSource"`
+	OperatorUserID string `json:"operatorUserID"`
+	Ex             string `json:"ex"`
+	AttachedInfo   string `json:"attachedInfo"`
 }
 
+// LocalFriend is written completely, so that emptied fields are stored.
 type LocalFriend struct {
 	OwnerUserID    string `json:"ownerUserID,omitempty"`
 	FriendUserID   string `json:"friendUserID,omitempty"`
-	Remark         string `json:"remark,omitempty"`
-	CreateTime     int64  `json:"createTime,omitempty"`
-	AddSource      int32  `json:"addSource,omitempty"`
-	OperatorUserID string `json:"operatorUserID,omitempty"`
-	Nickname       string `json:"nickname,omitempty"`
-	FaceURL        string `json:"faceURL,omitempty"`
-	Ex             string `json:"ex,omitempty"`
-	AttachedInfo   string `json:"attachedInfo,omitempty"`
-	IsPinned       bool   `json:"isPinned,omitempty"`
+	Remark         string `json:"remark"`
+	CreateTime     int64  `json:"createTime"`
+	AddSource      int32  `json:"addSource"`
+	OperatorUserID string `json:"operatorUserID"`
+	Nickname       string `json:"nickname"`
+	FaceURL        string `json:"faceURL"`
+	Ex             string `json:"ex"`
+	AttachedInfo   string `json:"attachedInfo"`
+	IsPinned       bool   `json:"isPinned"`
 }
 
 type LocalUser struct {
