@@ -5,9 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
-	"os/exec"
 	"reflect"
-	"strings"
 	"testing"
 
 	"github.com/openimsdk/openim-sdk-core/v3/open_im_sdk_callback"
@@ -209,38 +207,40 @@ type nopKvListener struct{}
 
 func (nopKvListener) OnMessageKvInfoChanged(string) {}
 
-// KNOWN ISSUE, current behavior. Clearing a listener by passing nil panics in the calling thread of the app, because
-// listenerCall uses reflection and does not recover. Right behavior: go back to the default listener.
-func TestKnownIssue_NilListenerPanics(t *testing.T) {
-	useContext(t, LogoutStatus)
-	defer func() {
-		if recover() == nil {
-			t.Fatal("no panic, the issue is fixed")
-		}
-	}()
+func TestListeners_NilRestoresTheDefault(t *testing.T) {
+	u := useContext(t, LogoutStatus)
+	bg := context.Background()
+	custom := markedUserListener{ch: make(chan string, 9)}
+	SetUserListener(custom)
+	SetMessageKvInfoListener(nopKvListener{})
 	SetGroupListener(nil)
+	SetFriendListener(nil)
+	SetConversationListener(nil)
+	SetAdvancedMsgListener(nil)
+	SetCustomBusinessListener(nil)
+	SetUserListener(nil)
+	SetMessageKvInfoListener(nil)
+	u.userOnlineStatusChange(map[string][]int32{"bob": {1}}) // must not reach a missing listener
+	equal(t, "events of the removed listener", len(custom.ch), 0)
+	for i, pair := range [][2]any{
+		{u.GroupListener(), newEmptyGroupListener(bg)}, {u.FriendshipListener(), newEmptyFriendshipListener(bg)},
+		{u.ConversationListener(), newEmptyConversationListener(bg)}, {u.AdvancedMsgListener(), newEmptyAdvancedMsgListener(bg)},
+		{u.BusinessListener(), newEmptyCustomBusinessListener(bg)}, {u.UserListener(), newEmptyUserListener(bg)},
+	} {
+		equal(t, fmt.Sprintf("type of listener %d", i), fmt.Sprintf("%T", pair[0]), fmt.Sprintf("%T", pair[1]))
+	}
+	if u.MsgKvListener() != nil {
+		t.Fatal("this listener has no default")
+	}
 }
 
-const crashEnv = "OPEN_IM_SDK_TEST_CRASH"
-
-// KNOWN ISSUE, current behavior. SendMessage is the only call that does not check the login. Before a login there is no
-// database, and the nil access happens in a sending goroutine that does not recover, so the whole app ends.
-// Right behavior: OnError with SDKNotLoginError, like every other function.
-func TestKnownIssue_SendMessageBeforeLoginCrashesTheApp(t *testing.T) {
-	if os.Getenv(crashEnv) != "" {
-		useContext(t, LogoutStatus)
-		cb := newResult()
-		SendMessage(cb, "op", `{"clientMsgID":"c1","contentType":101,"textElem":{"content":"hi"}}`, "bob", "", `{}`, false)
-		fmt.Println("callback:", cb.wait(t))
-		return
-	}
-	cmd := exec.Command(os.Args[0], "-test.run=^TestKnownIssue_SendMessageBeforeLoginCrashesTheApp$")
-	cmd.Env = append(os.Environ(), crashEnv+"=1")
-	out, err := cmd.CombinedOutput()
-	if err == nil || !strings.Contains(string(out), "nil pointer dereference") {
-		t.Fatalf("the app survived (%v), the issue is fixed:\n%s", err, out)
-	}
-	if !strings.Contains(string(out), "conversation_msg") {
-		t.Fatalf("crashed somewhere else:\n%s", out)
+func TestSendMessage_BeforeLoginIsAnError(t *testing.T) {
+	for _, status := range []int{LogoutStatus, Logging} {
+		useContext(t, status)
+		for _, send := range []func(open_im_sdk_callback.SendMsgCallBack, string, string, string, string, string, bool){SendMessage, SendMessageNotOss} {
+			cb := newResult()
+			send(cb, "op", `{"clientMsgID":"c1","contentType":101,"textElem":{"content":"hi"}}`, "bob", "", `{}`, false)
+			equal(t, "code", cb.wait(t).code, sdkerrs.SDKNotLoginError)
+		}
 	}
 }

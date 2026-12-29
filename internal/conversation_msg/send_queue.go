@@ -42,6 +42,8 @@ type messageSender struct {
 	conversation *Conversation
 	queue        chan *sendTask
 	wg           sync.WaitGroup
+	done         chan struct{} // closed on logout
+	stopOnce     sync.Once
 
 	textSeq  atomic.Int64
 	mediaSeq atomic.Int64
@@ -57,6 +59,7 @@ func newMessageSender(conversation *Conversation) *messageSender {
 	ms := &messageSender{
 		conversation: conversation,
 		queue:        make(chan *sendTask, sendTaskQueueSize),
+		done:         make(chan struct{}),
 		estimator:    newThresholdEstimator(),
 	}
 	for i := 0; i < workers; i++ {
@@ -66,12 +69,33 @@ func newMessageSender(conversation *Conversation) *messageSender {
 	return ms
 }
 
+// StopSending ends the send workers when the user logs out. Messages that still wait are answered with an error.
+func (c *Conversation) StopSending() {
+	sender := c.getSender()
+	sender.stopOnce.Do(func() { close(sender.done) })
+}
+
+func (m *messageSender) stopped() bool {
+	select {
+	case <-m.done:
+		return true
+	default:
+		return false
+	}
+}
+
 func (m *messageSender) submit(task *sendTask) error {
+	if m.stopped() {
+		return sdkerrs.ErrLoginOut.Wrap()
+	}
 	task.enqueueAt = time.Now()
 	m.decorate(task)
 	for i := 0; i < maxSendEnqueueRetry; i++ {
 		select {
 		case m.queue <- task:
+			if m.stopped() { // the workers may have ended before they saw the task
+				m.drain()
+			}
 			return nil
 		default:
 			time.Sleep(sendEnqueueRetryInterval)
@@ -119,8 +143,26 @@ func (m *messageSender) shouldKeepMediaOrdered(size int64) bool {
 
 func (m *messageSender) worker() {
 	defer m.wg.Done()
-	for task := range m.queue {
-		m.runTask(task)
+	for {
+		select {
+		case <-m.done:
+			m.drain()
+			return
+		case task := <-m.queue:
+			m.runTask(task)
+		}
+	}
+}
+
+// drain runs the tasks that are left. After the logout they fail quickly, and so every message gets an answer.
+func (m *messageSender) drain() {
+	for {
+		select {
+		case task := <-m.queue:
+			m.runTask(task)
+		default:
+			return
+		}
 	}
 }
 

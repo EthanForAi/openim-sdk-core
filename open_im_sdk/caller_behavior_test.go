@@ -254,15 +254,24 @@ func TestMessageCall_HandsTheCallbackToTheFunction(t *testing.T) {
 	equal(t, "further callbacks", len(cb.ch), 0)
 }
 
-// KNOWN ISSUE, current behavior. syncCall and messageCall are meant to convert numbers, but setNumeric gets a pointer to
-// an interface instead of a pointer to a number, so the function always receives 0. All exported functions pass the
-// exact type today, so only a future or external caller is affected. Right behavior: the function receives 5.
-func TestKnownIssue_ConvertedNumbersBecomeZero(t *testing.T) {
+func TestCalls_ConvertNumbers(t *testing.T) {
 	useContext(t, Logged)
-	equal(t, "syncCall", syncCall("op", func(_ context.Context, n int64) int64 { return n }, int32(5)), "0")
-	var got int64 = -1
-	messageCall(newResult(), "op", func(_ context.Context, n int64) { got = n }, int32(5))
-	equal(t, "messageCall", got, int64(0))
+	equal(t, "syncCall", syncCall("op", func(_ context.Context, n int64) int64 { return n }, int32(5)), "5")
+	equal(t, "syncCall with a named type", syncCall("op", func(_ context.Context, d time.Duration) int64 { return int64(d) }, 5), "5")
+	var got float64 = -1
+	messageCall(newResult(), "op", func(_ context.Context, n float64) { got = n }, int32(5))
+	equal(t, "messageCall", got, float64(5))
+}
+
+func TestCall_NilArgument(t *testing.T) {
+	useContext(t, Logged)
+	res, err := call_("op", func(_ context.Context, s fmt.Stringer, p *point, l []int) bool {
+		return s == nil && p == nil && l == nil
+	}, nil, nil, nil)
+	equal(t, "all nil", []any{res, err}, []any{true, nil})
+	if _, err := call_("op", func(context.Context, int) {}, nil); !sdkerrs.ErrSdkInternal.Is(err) {
+		t.Fatalf("nil for a number: error = %v", err)
+	}
 }
 
 func TestSetNumeric_ConvertsBetweenNumberTypes(t *testing.T) {

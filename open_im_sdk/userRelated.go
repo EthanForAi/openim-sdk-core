@@ -36,6 +36,7 @@ import (
 	"github.com/openimsdk/openim-sdk-core/v3/internal/user"
 	"github.com/openimsdk/openim-sdk-core/v3/open_im_sdk_callback"
 	"github.com/openimsdk/openim-sdk-core/v3/pkg/ccontext"
+	"github.com/openimsdk/openim-sdk-core/v3/pkg/cliconf"
 	"github.com/openimsdk/openim-sdk-core/v3/pkg/common"
 	"github.com/openimsdk/openim-sdk-core/v3/pkg/constant"
 	"github.com/openimsdk/openim-sdk-core/v3/pkg/db"
@@ -85,7 +86,6 @@ func (u *UserContext) initResources() {
 
 	u.longConnMgr = interaction.NewLongConnMgr(u.ctx, u.userOnlineStatusChange, u.msgSyncerCh, u.loginMgrCh)
 	u.ctx = ccontext.WithApiErrCode(u.ctx, &apiErrCallback{loginMgrCh: u.loginMgrCh, listener: u.ConnListener})
-	u.setLoginStatus(LogoutStatus)
 	u.user = user.NewUser(u.conversationEventQueue)
 	u.file = file.NewFile()
 	u.relation = relation.NewRelation(u.conversationEventQueue, u.user)
@@ -95,6 +95,8 @@ func (u *UserContext) initResources() {
 	u.conversation = conv.NewConversation(u.longConnMgr, u.msgSyncerCh, u.conversationEventQueue,
 		u.relation, u.group, u.user, u.file)
 	u.setListener(ctx)
+	u.setLoginUserID("")
+	u.setLoginStatus(LogoutStatus) // last, because the app may log in again as soon as it sees this
 }
 
 // CheckResourceLoad checks the SDK is resource load status.
@@ -244,11 +246,11 @@ func (u *UserContext) Relation() *relation.Relation {
 }
 
 func (u *UserContext) SetConversationListener(conversationListener open_im_sdk_callback.OnConversationListener) {
-	u.conversationListener = conversationListener
+	u.conversationListener = listenerOrDefault(u.ctx, conversationListener, newEmptyConversationListener)
 }
 
 func (u *UserContext) SetAdvancedMsgListener(advancedMsgListener open_im_sdk_callback.OnAdvancedMsgListener) {
-	u.advancedMsgListener = advancedMsgListener
+	u.advancedMsgListener = listenerOrDefault(u.ctx, advancedMsgListener, newEmptyAdvancedMsgListener)
 }
 
 func (u *UserContext) SetMessageKvInfoListener(messageKvInfoListener open_im_sdk_callback.OnMessageKvInfoListener) {
@@ -256,23 +258,39 @@ func (u *UserContext) SetMessageKvInfoListener(messageKvInfoListener open_im_sdk
 }
 
 func (u *UserContext) SetFriendshipListener(friendshipListener open_im_sdk_callback.OnFriendshipListener) {
-	u.friendshipListener = friendshipListener
+	u.friendshipListener = listenerOrDefault(u.ctx, friendshipListener, newEmptyFriendshipListener)
 }
 
 func (u *UserContext) SetGroupListener(groupListener open_im_sdk_callback.OnGroupListener) {
-	u.groupListener = groupListener
+	u.groupListener = listenerOrDefault(u.ctx, groupListener, newEmptyGroupListener)
 }
 
 func (u *UserContext) SetUserListener(userListener open_im_sdk_callback.OnUserListener) {
-	u.userListener = userListener
+	u.userListener = listenerOrDefault(u.ctx, userListener, newEmptyUserListener)
 }
 
 func (u *UserContext) SetCustomBusinessListener(listener open_im_sdk_callback.OnCustomBusinessListener) {
-	u.businessListener = listener
+	u.businessListener = listenerOrDefault(u.ctx, listener, newEmptyCustomBusinessListener)
+}
+
+// listenerOrDefault returns the default for a missing listener, because the modules call their listener without a check.
+func listenerOrDefault[T any](ctx context.Context, listener T, newFunc func(context.Context) T) T {
+	if any(listener) == nil {
+		return newFunc(ctx)
+	}
+	return listener
 }
 
 func (u *UserContext) GetLoginUserID() string {
+	u.w.Lock()
+	defer u.w.Unlock()
 	return u.loginUserID
+}
+
+func (u *UserContext) setLoginUserID(userID string) {
+	u.w.Lock()
+	defer u.w.Unlock()
+	u.loginUserID = userID
 }
 
 func (u *UserContext) logoutListener(ctx context.Context) {
@@ -377,8 +395,12 @@ func (u *UserContext) login(ctx context.Context, userID, token string) error {
 
 	u.info.UserID = userID
 	u.info.Token = token
+	u.setLoginUserID(userID)
+	cliconf.SetLoginUserID(userID)
 
 	if err := u.initialize(ctx, userID); err != nil {
+		u.Exit()
+		u.initResources() // also resets the status
 		return err
 	}
 
@@ -415,6 +437,7 @@ func (u *UserContext) initialize(ctx context.Context, userID string) error {
 	u.conversation.SetDataDir(u.info.DataDir)
 	err = u.msgSyncer.LoadSeq(ctx)
 	if err != nil {
+		_ = u.db.Close(ctx)
 		return err
 	}
 	return nil
@@ -490,6 +513,7 @@ func (u *UserContext) logout(ctx context.Context, isTokenValid bool) error {
 		}
 	}
 	u.Exit()
+	u.conversation.StopSending()
 	err := u.db.Close(u.ctx)
 	if err != nil {
 		log.ZWarn(ctx, "TriggerCmdLogout db recycle resources failed...", err)
@@ -517,7 +541,7 @@ func (u *UserContext) setAppBackgroundStatus(ctx context.Context, isBackground b
 		}
 	}
 	var resp sdkws.SetAppBackgroundStatusResp
-	err := u.longConnMgr.SendReqWaitResp(ctx, &sdkws.SetAppBackgroundStatusReq{UserID: u.loginUserID, IsBackground: isBackground}, constant.SetBackgroundStatus, &resp)
+	err := u.longConnMgr.SendReqWaitResp(ctx, &sdkws.SetAppBackgroundStatusReq{UserID: u.GetLoginUserID(), IsBackground: isBackground}, constant.SetBackgroundStatus, &resp)
 	if err != nil {
 		return err
 	} else {

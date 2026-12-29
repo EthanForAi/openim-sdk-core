@@ -22,7 +22,6 @@ import (
 
 	"github.com/openimsdk/openim-sdk-core/v3/open_im_sdk_callback"
 	"github.com/openimsdk/openim-sdk-core/v3/pkg/ccontext"
-	"github.com/openimsdk/openim-sdk-core/v3/pkg/cliconf"
 	"github.com/openimsdk/openim-sdk-core/v3/pkg/network"
 	pbConstant "github.com/openimsdk/protocol/constant"
 
@@ -116,7 +115,6 @@ func GetLoginStatus(operationID string) int {
 }
 
 func (u *UserContext) Login(ctx context.Context, userID, token string) error {
-	cliconf.SetLoginUserID(u.loginUserID)
 	return u.login(ctx, userID, token)
 }
 

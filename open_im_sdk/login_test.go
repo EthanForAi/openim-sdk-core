@@ -218,8 +218,7 @@ func (s *session) waitStatus(want int) {
 	}
 }
 
-// waitLoggedOut waits for the end of an automatic logout. The status alone is not enough,
-// see TestKnownIssue_LoggedOutStatusIsVisibleBeforeTheLogoutIsFinished.
+// waitLoggedOut waits for the end of an automatic logout.
 func (s *session) waitLoggedOut() {
 	s.t.Helper()
 	s.waitStatus(LogoutStatus)
@@ -351,21 +350,19 @@ func TestLogin_FailsWithoutAUsableDatabase(t *testing.T) {
 	s.mustLogin("alice")
 }
 
-// KNOWN ISSUE, current behavior. After a failed login the status stays "logging in", so an app that waits for the end of
-// the login waits forever. Right behavior: LogoutStatus.
-func TestKnownIssue_FailedLoginKeepsTheLoggingStatus(t *testing.T) {
+func TestLogin_FailureResetsTheStatus(t *testing.T) {
 	s := newSession(t, func(c *sdk_struct.IMConfig) { c.DataDir += "/missing" })
 	equal(t, "login", s.login("alice", "test-token").ok, false)
-	equal(t, "status", GetLoginStatus("op"), Logging)
+	equal(t, "status, user", []any{GetLoginStatus("op"), GetLoginUserID()}, []any{LogoutStatus, ""})
 }
 
-// KNOWN ISSUE, current behavior. UserContext.loginUserID is never set. GetLoginUserID always returns an empty string, the
-// background status is sent without a user, and the client configuration is requested for the user "".
-// Right behavior: the ID of the logged in user in all three places.
-func TestKnownIssue_LoginUserIDIsAlwaysEmpty(t *testing.T) {
+func TestLogin_UserIDIsKnownUntilTheLogout(t *testing.T) {
 	s := newSession(t, nil)
+	equal(t, "before the login", GetLoginUserID(), "")
 	s.mustLogin("alice")
-	equal(t, "GetLoginUserID", GetLoginUserID(), "")
+	equal(t, "GetLoginUserID", GetLoginUserID(), "alice")
+	equal(t, "second login", s.login("bob", "test-token").ok, false)
+	equal(t, "after a rejected second login", GetLoginUserID(), "alice")
 	cb := newResult()
 	SetAppBackgroundStatus(cb, "op", true)
 	equal(t, "result", cb.wait(t).ok, true)
@@ -373,13 +370,15 @@ func TestKnownIssue_LoginUserIDIsAlwaysEmpty(t *testing.T) {
 	if err := proto.Unmarshal(s.request(constant.SetBackgroundStatus).Data, &in); err != nil {
 		t.Fatal(err)
 	}
-	equal(t, "user in the request", in.UserID, "")
+	equal(t, "user in the request", in.UserID, "alice")
 	cb = newResult()
 	GetUserClientConfig(cb, "op")
 	equal(t, "client configuration", cb.wait(t).ok, true)
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	equal(t, "configuration requested for", s.apiBody["/user/get_user_client_config"], `{"userID":""}`)
+	equal(t, "configuration requested for", s.apiBody["/user/get_user_client_config"], `{"userID":"alice"}`)
+	s.mu.Unlock()
+	equal(t, "logout", s.logout().ok, true)
+	equal(t, "after the logout", GetLoginUserID(), "")
 }
 
 func TestBackground_StatusIsSentAndReturningSynchronizes(t *testing.T) {
@@ -482,16 +481,10 @@ func TestKnownIssue_TokenIsWrittenToTheLog(t *testing.T) {
 	t.Fatal("the token is not in the log, the issue is fixed")
 }
 
-// KNOWN ISSUE, current behavior. initResources sets LogoutStatus before it replaces the modules and their listeners. An
-// app that logs in again as soon as it sees the status, for example after OnUserTokenExpired, gets a half built session:
-// Login succeeds, but readPump panics on the missing listener and the SDK never connects.
-// Right behavior: the status changes after everything is ready.
-func TestKnownIssue_LoggedOutStatusIsVisibleBeforeTheLogoutIsFinished(t *testing.T) {
-	if raceEnabled {
-		t.Skip("the test looks at the modules while they are replaced")
-	}
+// An app may log in again as soon as it sees the status, for example after OnUserTokenExpired.
+func TestLogout_StatusChangesWhenEverythingIsReady(t *testing.T) {
 	u := useContext(t, Logged)
-	for end := time.Now().Add(time.Minute); time.Now().Before(end); {
+	for range 200 {
 		u.setLoginStatus(Logged)
 		old, done := u.conversation, make(chan struct{})
 		go func() { defer close(done); u.InitResources() }()
@@ -500,27 +493,25 @@ func TestKnownIssue_LoggedOutStatusIsVisibleBeforeTheLogoutIsFinished(t *testing
 		stale := u.conversation == old
 		<-done
 		if stale {
-			return
+			t.Fatal("the status changed before the modules were replaced")
 		}
 	}
-	t.Fatal("the modules were always replaced before the status changed, the issue is fixed")
 }
 
-// KNOWN ISSUE, current behavior. The first message of a session starts one send worker per CPU core. Nothing closes their
-// queue, so they and the objects of the session stay in memory after the logout, again for every login that sends.
-// Right behavior: the workers end with the session.
-func TestKnownIssue_SendWorkersSurviveTheLogout(t *testing.T) {
+func TestLogout_EndsTheSendWorkers(t *testing.T) {
 	const worker = "conversation_msg.newMessageSender in goroutine" // the creator of the workers
 	s := newSession(t, nil)
 	s.mustLogin("alice")
-	before := len(goroutines(worker))
 	cb := newResult()
 	SendMessage(cb, "op", `{}`, "", "", `{}`, false)
 	equal(t, "sent without a receiver", cb.wait(t).ok, false)
-	started := len(goroutines(worker)) - before
-	equal(t, "logout", s.logout().ok, true)
-	time.Sleep(50 * time.Millisecond)
-	if left := len(goroutines(worker)) - before; started == 0 || left != started {
-		t.Fatalf("started %d workers, %d left", started, left)
+	if len(goroutines(worker)) == 0 {
+		t.Fatal("no send worker was started")
 	}
+	equal(t, "logout", s.logout().ok, true)
+	s.waitGoroutines(worker)
+	s.mustLogin("alice")
+	cb = newResult()
+	SendMessage(cb, "op", `{}`, "", "", `{}`, false)
+	equal(t, "the next session answers", cb.wait(t).code, sdkerrs.ArgsError)
 }
