@@ -65,11 +65,17 @@ func TestUploadFile_RetryAfterFailedPartSendsOnlyTheRest(t *testing.T) {
 	if bitmap.Get(5) || recorded < 2 {
 		t.Fatalf("recorded parts = %d, rejected part recorded = %v", recorded, bitmap.Get(5))
 	}
+	// The server may still be handling a part that was canceled when part 6 failed.
+	s.mu.Lock()
 	s.putStatus = nil
+	s.mu.Unlock()
 	retry := &ufEvents{}
 	_, err = f.UploadFile(ctx, &UploadFileReq{Filepath: path, Name: "a"}, retry)
 	ufMust(t, err)
-	if !bytes.Equal(s.stored(), data) || len(s.initiated) != 1 || retry.typ != 2 {
+	stored := s.stored()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !bytes.Equal(stored, data) || len(s.initiated) != 1 || retry.typ != 2 {
 		t.Errorf("retry: initiated %d, type %d", len(s.initiated), retry.typ)
 	}
 	for i := 0; i < 5; i++ {
