@@ -261,20 +261,18 @@ func TestRevokedTextIsRemovedFromThePreviewOfAQuote(t *testing.T) {
 	cmsgEq(t, "text in the preview", strings.Contains(e.conv(cmsgSingle).LatestMsg, "text 2"), false)
 }
 
-// KNOWN ISSUE, current behavior. A message the user deleted must not come back as the preview. The
-// preview is taken from the newest row, including deleted ones.
-func TestKnownIssue_RevokePutsADeletedMessageInThePreview(t *testing.T) {
+// A message the user deleted must not come back as the preview.
+func TestRevoke_DeletedMessageStaysOutOfThePreview(t *testing.T) {
 	t.Parallel()
 	e := cmsgRevokeEnv(t)
 	e.must(e.c.DeleteMessageFromLocalStorage(e.ctx, cmsgSingle, "m3"))
 	cmsgEq(t, "preview after the deletion", e.latest(cmsgSingle).ClientMsgID, "m2")
 	e.must(e.c.RevokeMessage(e.ctx, cmsgSingle, "m2"))
-	cmsgEq(t, "preview", e.latest(cmsgSingle).ClientMsgID, "m3")
+	cmsgEq(t, "preview", e.latest(cmsgSingle).ClientMsgID, "m2")
 }
 
-// KNOWN ISSUE, current behavior. A revocation must be reported once, with a time in milliseconds.
-// The revoker reports it at once with a time in seconds, and again when the server notice arrives.
-func TestKnownIssue_RevokerIsToldTwiceWithDifferentTimeUnits(t *testing.T) {
+// The revoker is told at once and again when the notice of the server arrives, both times in milliseconds.
+func TestRevoke_TimeIsInMilliseconds(t *testing.T) {
 	t.Parallel()
 	e := cmsgRevokeEnv(t)
 	e.must(e.c.RevokeMessage(e.ctx, cmsgSingle, "m2"))
@@ -283,8 +281,8 @@ func TestKnownIssue_RevokerIsToldTwiceWithDifferentTimeUnits(t *testing.T) {
 		SesstionType: constant.SingleChatType, RevokeTime: now}))
 	got := e.rec.of("Revoked")
 	cmsgEq(t, "callbacks", len(got), 2)
-	if at := cmsgDecode[sdk_struct.MessageRevoked](t, got[0]).RevokeTime; at > now/100 {
-		t.Errorf("first time %d is in milliseconds, the issue looks fixed", at)
+	if at := cmsgDecode[sdk_struct.MessageRevoked](t, got[0]).RevokeTime; at < now-60000 || at > now {
+		t.Errorf("first time = %d, want milliseconds", at)
 	}
 	cmsgEq(t, "second time", cmsgDecode[sdk_struct.MessageRevoked](t, got[1]).RevokeTime, now)
 }

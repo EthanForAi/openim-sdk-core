@@ -68,11 +68,7 @@ func TestLocalDBMessage_InsertAndGetKeepsEveryField(t *testing.T) {
 func TestLocalDBMessage_TablePerConversation(t *testing.T) {
 	ctx := context.Background()
 	d := ldbNew(t)
-	// Writing without a table fails; the read paths create the table lazily.
-	if err := d.InsertMessage(ctx, "sg_new", ldbFullMsg()); err == nil {
-		t.Error("InsertMessage into a missing table succeeded")
-	}
-	ldbNoErr(t, d.BatchInsertMessageList(ctx, "sg_new", nil))
+	// The first access creates the table.
 	ldbNoErr(t, d.InsertMessage(ctx, "sg_new", ldbFullMsg()))
 	if err := d.BatchInsertMessageList(ctx, "sg_new", []*model_struct.LocalChatLog{}); err == nil {
 		t.Error("empty non-nil list is expected to be reported by gorm")

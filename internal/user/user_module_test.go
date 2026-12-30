@@ -449,14 +449,12 @@ func TestGetUsersInfo_CacheAndErrors(t *testing.T) {
 	}
 }
 
-// KNOWN ISSUE, current behavior. See TestKnownIssue_BatchFetchAsksForAllKeysOncePerMissingKey in pkg/cache.
-// n unknown users are sent to the server as n*n IDs. Every ID should be sent once.
-func TestKnownIssue_GetUsersInfoSendsRepeatedIDs(t *testing.T) {
+func TestGetUsersInfo_AsksForEveryIDOnce(t *testing.T) {
 	f := newUsrFixture(t)
 	f.serverUsers(usrInfo("a", "A"), usrInfo("b", "B"))
 	_, err := f.u.GetUsersInfo(f.ctx, []string{"a", "b"})
 	f.must(err)
-	f.equal("asked for", usrSent(f.api, api.GetUsersInfo).UserIDs, []string{"a", "b", "a", "b"})
+	f.equal("asked for", usrSent(f.api, api.GetUsersInfo).UserIDs, []string{"a", "b"})
 }
 
 func TestUsersFromServer(t *testing.T) {

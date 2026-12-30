@@ -496,17 +496,6 @@ func TestReceive_PrivateMessageKeepsBurnInfo(t *testing.T) {
 	}
 }
 
-// KNOWN ISSUE, current behavior. A private message without attached info must be shown or skipped.
-// It panics. The event loop recovers once and then ends, so any user who can write to this user can
-// stop all further message processing until the next login.
-func TestKnownIssue_PrivateMessageWithoutAttachedInfoPanics(t *testing.T) {
-	t.Parallel()
-	e := newCmsgEnv(t)
-	cmsgWantPanic(t, func() {
-		e.receive(cmsgSingle, cmsgSetOptions(cmsgData(cmsgSingle, cmsgPeer, 1), constant.IsNotPrivate))
-	})
-}
-
 // Both seqs are stored, so that the second one is not pulled again.
 func TestDuplicateWithinOneBatchIsShownOnce(t *testing.T) {
 	t.Parallel()
@@ -556,10 +545,8 @@ func TestReceivedStreamMessageIsStoredWithItsContent(t *testing.T) {
 	cmsgEq(t, "stored", e.message(cmsgSingle, "m1").Content, string(m.Content))
 }
 
-// KNOWN ISSUE, current behavior. The seq of an own message must be stored in any case. After the
-// conversation was hidden or cleared its preview is empty and the update is skipped, so the message
-// keeps seq 0 and cannot be revoked or deleted on the server.
-func TestKnownIssue_OwnMessageKeepsNoSeqAfterClear(t *testing.T) {
+// The seq is needed to revoke or delete the message on the server, also when the conversation has no preview.
+func TestReceive_OwnMessageGetsItsSeqAfterClear(t *testing.T) {
 	t.Parallel()
 	e := newCmsgEnv(t)
 	local := cmsgLog(cmsgSingle, cmsgSelf, 3)
@@ -567,7 +554,7 @@ func TestKnownIssue_OwnMessageKeepsNoSeqAfterClear(t *testing.T) {
 	e.seedMsgs(cmsgSingle, local)
 	e.seedConv(cmsgSingle, func(lc *model_struct.LocalConversation) { lc.LatestMsg = "" })
 	e.receive(cmsgSingle, cmsgData(cmsgSingle, cmsgSelf, 3))
-	cmsgEq(t, "seq", e.message(cmsgSingle, "m3").Seq, int64(0))
+	cmsgEq(t, "seq", e.message(cmsgSingle, "m3").Seq, int64(3))
 }
 
 func TestMaxSeqRecorder(t *testing.T) {

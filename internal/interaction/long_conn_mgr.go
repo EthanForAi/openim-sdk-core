@@ -161,13 +161,14 @@ func (c *LongConnMgr) RegisterSendOrder(lane ccontext.SendOrderLane, seq int64, 
 }
 
 // SkipSendOrder tells the write loop that the message with this number will not come, so that the next ones do not wait
-// for it. ctx must end when the user logs out.
+// for it. It gives up when the user logs out.
 func (c *LongConnMgr) SkipSendOrder(ctx context.Context, order *ccontext.SendOrderInfo) {
 	if ctx.Err() != nil {
 		return
 	}
 	select {
 	case <-ctx.Done():
+	case <-c.done:
 	case c.send <- Message{Order: order}:
 	}
 }

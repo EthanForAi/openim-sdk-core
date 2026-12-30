@@ -483,9 +483,8 @@ func TestSendMessage_OnlineOnlyTimeoutIsAnError(t *testing.T) {
 	cmsgEq(t, "code", cmsgErrCode(err), sdkerrs.NetworkTimeoutError)
 }
 
-// KNOWN ISSUE, current behavior. A send that timed out must be reported through OnError. The message
-// is stored as failed, but the shadowed error is nil, so the caller gets OnSuccess.
-func TestKnownIssue_TimeoutIsReportedAsSuccess(t *testing.T) {
+// A send that timed out is stored as failed and reported through OnError.
+func TestSendMessage_TimeoutIsReportedAsError(t *testing.T) {
 	t.Parallel()
 	e := newCmsgEnv(t).connect()
 	e.ws.fail(constant.SendMsg, sdkerrs.NetworkTimeoutError, "timeout")
@@ -496,8 +495,8 @@ func TestKnownIssue_TimeoutIsReportedAsSuccess(t *testing.T) {
 	e.must(err)
 	cb.wait(t)
 	cmsgEq(t, "stored status", e.message(cmsgSingle, id).Status, int32(constant.MsgStatusSendFailed))
-	cmsgEq(t, "OnSuccess calls", len(cb.success), 1)
-	cmsgEq(t, "OnError calls", len(cb.errCodes), 0)
+	cmsgEq(t, "OnSuccess calls", len(cb.success), 0)
+	cmsgEq(t, "OnError calls", len(cb.errCodes), 1)
 }
 
 // A forwarded message has the "sent" status before the request, because its files are not uploaded again.
@@ -545,21 +544,20 @@ func TestUnsupportedTypeIsRefusedBeforeItIsStored(t *testing.T) {
 	cmsgEq(t, "frames", len(e.ws.sent(t)), 0)
 }
 
-// KNOWN ISSUE, current behavior. An online only media message is not stored, so there is nothing to
-// update. The inverted condition updates it anyway, which fails and the message is never sent.
-func TestKnownIssue_OnlineOnlyMediaWithoutUploadIsNotSent(t *testing.T) {
+// An online only message is not stored, so there is nothing to update before it is sent.
+func TestSendMessageNotOss_OnlineOnlyMedia(t *testing.T) {
 	t.Parallel()
 	e := newCmsgEnv(t).connect().acceptSends()
 	for name, fill := range cmsgMediaTypes() {
 		t.Run(name, func(t *testing.T) {
 			m := e.text("")
 			fill(m)
-			if _, err := e.c.sendMessageNotOss(e.sendCtx(cmsgNewCallback()), m, cmsgPeer, "", nil, true); err == nil {
-				t.Error("the message was sent, the issue looks fixed")
+			if _, err := e.c.sendMessageNotOss(e.sendCtx(cmsgNewCallback()), m, cmsgPeer, "", nil, true); err != nil {
+				t.Error(err)
 			}
 		})
 	}
-	cmsgEq(t, "frames", len(e.ws.sent(t)), 0)
+	cmsgEq(t, "frames", len(e.ws.sent(t)), len(cmsgMediaTypes()))
 }
 
 func TestSendWithoutOwnMemberRowUsesTheUserNickname(t *testing.T) {

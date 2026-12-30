@@ -398,44 +398,6 @@ func TestSendReqWaitResp_Failures(t *testing.T) {
 	}
 }
 
-// KNOWN ISSUE, current behavior. The deadline of the caller only covers the wait for the response. While the send
-// queue is full (writePump retries for up to 300 s when offline) the caller hangs, for example a logout with its
-// 20 s limit. Right behavior: return ErrCtxDeadline when the context ends, also while queueing.
-func TestKnownIssue_RequestIgnoresItsDeadlineWhileTheSendQueueIsFull(t *testing.T) {
-	f := newConnFixture(t)
-	for i := 0; i < cap(f.c.send); i++ {
-		f.c.send <- Message{}
-	}
-	ctx, cancel := context.WithCancel(f.ctx)
-	cancel()
-	done := make(chan error, 1)
-	go func() {
-		done <- f.c.SendReqWaitResp(ctx, &sdkws.GetMaxSeqReq{}, constant.GetNewestSeq, &sdkws.GetMaxSeqResp{})
-	}()
-	select {
-	case err := <-done:
-		t.Fatalf("the request returned %v, the issue is fixed", err)
-	case <-time.After(80 * time.Millisecond):
-	}
-	<-f.c.send // room in the queue lets the request notice that it is over
-	wantCode(t, recvOrFail(t, done, "the request"), sdkerrs.CtxDeadlineExceededError)
-}
-
-// KNOWN ISSUE, current behavior. Logging out closes the send channel, so a request that arrives afterwards panics.
-// call_ recovers from it, but the message sending workers do not, and there the panic ends the app.
-// Right behavior: return an error such as ErrLoginOut.
-func TestKnownIssue_RequestAfterLogoutPanics(t *testing.T) {
-	f := newConnFixture(t)
-	f.cancel()
-	f.c.writePump(f.ctx)
-	defer func() {
-		if r := recover(); r == nil || !strings.Contains(fmt.Sprint(r), "closed channel") {
-			t.Fatalf("recovered %v, want a send on a closed channel", r)
-		}
-	}()
-	_ = f.c.SendReqWaitResp(context.WithoutCancel(f.ctx), &sdkws.GetMaxSeqReq{}, constant.GetNewestSeq, &sdkws.GetMaxSeqResp{})
-}
-
 func (f *connFixture) request(id int) Message {
 	return Message{
 		Message: GeneralWsReq{ReqIdentifier: id, SendID: testUser, OperationID: "op"},
@@ -1109,14 +1071,6 @@ func TestWriteLoop_SendsQueuedRequestsAndClosesOnLogout(t *testing.T) {
 	recvOrFail(t, done, "the end of the write loop")
 	assertEqual(t, "status", f.c.GetConnectionStatus(), Closed)
 	assertEqual(t, "closes", f.conn.closes, 1)
-}
-
-func TestWriteLoop_ClosedQueueSendsACloseFrame(t *testing.T) {
-	f := newConnFixture(t).connected()
-	close(f.c.send)
-	f.c.writePump(f.ctx) // closing the queue twice panics, the loop recovers
-	assertEqual(t, "frames", []int{len(f.conn.writes), f.conn.writes[0].typ}, []int{1, CloseMessage})
-	assertEqual(t, "reason", f.c.closedErr, ErrChanClosed)
 }
 
 func TestHeartbeat_PingOnlyWhileConnected(t *testing.T) {

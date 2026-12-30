@@ -327,19 +327,19 @@ func TestInsertMessage_BadArguments(t *testing.T) {
 	}
 }
 
-// KNOWN ISSUE, current behavior. A message must also be inserted into a new conversation. Its message
-// table is only created by reading or receiving, so the first insert fails.
-func TestKnownIssue_InsertIntoANewConversationFails(t *testing.T) {
+// The message table of a new conversation is created by the first insert.
+func TestInsertMessage_IntoANewConversation(t *testing.T) {
 	t.Parallel()
 	e := newCmsgEnv(t)
 	e.seedStdGroup()
-	if _, err := e.c.InsertSingleMessageToLocalStorage(e.ctx, e.text("x"), cmsgSelf, cmsgPeer); err == nil {
-		t.Error("single: no error, the issue looks fixed")
+	if _, err := e.c.InsertSingleMessageToLocalStorage(e.ctx, e.text("x"), cmsgSelf, cmsgPeer); err != nil {
+		t.Error("single:", err)
 	}
-	if _, err := e.c.InsertGroupMessageToLocalStorage(e.ctx, e.text("x"), cmsgGroupID, cmsgPeer); err == nil {
-		t.Error("group: no error, the issue looks fixed")
+	if _, err := e.c.InsertGroupMessageToLocalStorage(e.ctx, e.text("x"), cmsgGroupID, cmsgPeer); err != nil {
+		t.Error("group:", err)
 	}
-	cmsgEq(t, "queued changes", len(e.queue), 0)
+	cmsgEq(t, "stored in the single chat", len(e.messages(cmsgSingle)), 1)
+	cmsgEq(t, "stored in the group", len(e.messages(cmsgGroup)), 1)
 }
 
 func TestInsertedGroupMessageCreatesTheConversationOfTheGroup(t *testing.T) {

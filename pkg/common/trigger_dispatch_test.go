@@ -138,15 +138,15 @@ func TestDoListener_HandlesCommandsInOrderUntilLogout(t *testing.T) {
 	waitFor(t, done)
 }
 
-// KNOWN ISSUE, current behavior. A panic while handling one command ends the listener. All later messages, conversation
-// changes and notifications stay in the queue until the app logs in again, without any callback.
-// Right behavior: drop the bad command and continue with the next one.
-func TestKnownIssue_PanicInOneCommandStopsTheListener(t *testing.T) {
-	w, done := runWorker(context.Background())
+// The bad command is dropped and the next one is handled.
+func TestDoListener_GoesOnAfterAPanic(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	w, done := runWorker(ctx)
 	w.ch <- Cmd2Value{Cmd: "panic", Ctx: context.Background()}
-	waitFor(t, done)
 	w.ch <- Cmd2Value{Cmd: "next", Ctx: context.Background()}
-	if len(w.ch) != 1 || len(w.seen) != 0 {
-		t.Fatalf("%d queued, %d handled", len(w.ch), len(w.seen))
+	if got := waitFor(t, w.seen); got != "next" {
+		t.Fatalf("handled %q", got)
 	}
+	cancel()
+	waitFor(t, done)
 }

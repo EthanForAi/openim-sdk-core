@@ -262,10 +262,8 @@ func TestReconnect_FailedPullIsReportedAsFailedSync(t *testing.T) {
 	assertEqual(t, "synced seq", f.m.syncedMaxSeqs[testConv], int64(10))
 }
 
-// KNOWN ISSUE, current behavior. A connection event within 5 s of the previous one is dropped, although messages may
-// have been missed in between. They stay missing until the conversation gets its next message or the next reconnect.
-// Right behavior: remember the event and synchronize again.
-func TestKnownIssue_SecondReconnectWithinFiveSecondsIsNotSynced(t *testing.T) {
+// Messages may have been missed between two connections, so every new connection is followed by a sync.
+func TestReconnect_WithinFiveSecondsIsSynced(t *testing.T) {
 	f := newSyncFixture(t, map[string]int64{testConv: 10})
 	f.maxSeqs[testConv] = 10
 	connected := common.Cmd2Value{Cmd: constant.CmdConnSuccesss, Ctx: f.ctx}
@@ -275,20 +273,17 @@ func TestKnownIssue_SecondReconnectWithinFiveSecondsIsNotSynced(t *testing.T) {
 	f.maxSeqs[testConv] = 12 // two messages arrive while the connection is down for a moment
 	f.m.handlePushMsgAndEvent(connected)
 	f.m.handlePushMsgAndEvent(common.Cmd2Value{Cmd: constant.CmdWakeUpDataSync, Ctx: f.ctx})
-	assertEqual(t, "events", len(f.queue), 0)
-	assertEqual(t, "synced seq", f.m.syncedMaxSeqs[testConv], int64(10))
+	assertEqual(t, "events", drainEvents(f.queue), []string{"begin", "newMsgCome", "end"}) // the wake-up right after it is ignored
+	assertEqual(t, "synced seq", f.m.syncedMaxSeqs[testConv], int64(12))
 }
 
-// KNOWN ISSUE, current behavior. Only the last seq of a push is looked at. When the messages are not in order, the
-// newest one is dropped until the conversation gets another message or the next reconnect.
-// Right behavior: deliver 11 and 12.
-func TestKnownIssue_OutOfOrderPushDropsTheNewestMessage(t *testing.T) {
+func TestPush_OutOfOrderKeepsTheNewestMessage(t *testing.T) {
 	f := newSyncFixture(t, map[string]int64{testConv: 10})
 	f.push(testConv, 12, 11)
-	assertEqual(t, "delivered", f.delivered(constant.CmdNewMsgCome), map[string][]int64{testConv: {11}})
-	assertEqual(t, "synced seq", f.m.syncedMaxSeqs[testConv], int64(11))
+	assertEqual(t, "delivered", f.delivered(constant.CmdNewMsgCome), map[string][]int64{testConv: {11, 12}})
+	assertEqual(t, "synced seq", f.m.syncedMaxSeqs[testConv], int64(12))
 	f.push(testConv, 13)
-	assertEqual(t, "delivered later", f.delivered(constant.CmdNewMsgCome), map[string][]int64{testConv: {12, 13}})
+	assertEqual(t, "delivered later", f.delivered(constant.CmdNewMsgCome), map[string][]int64{testConv: {13}})
 }
 
 func TestPush_OverlapOnlyPullsTheMissingPart(t *testing.T) {

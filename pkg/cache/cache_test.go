@@ -226,17 +226,14 @@ func TestUserCache_SourcesAreOptional(t *testing.T) {
 	}
 }
 
-// KNOWN ISSUE, current behavior. For every key that is not cached, the whole key list is added to the query, cached keys
-// included. Three keys of which two are missing become six. The result is still correct, but a list of n unknown users
-// sends n*n IDs to the server. Right behavior: ask for the two missing keys once.
-func TestKnownIssue_BatchFetchAsksForAllKeysOncePerMissingKey(t *testing.T) {
+func TestUserCache_BatchFetchAsksForMissingKeysOnce(t *testing.T) {
 	s := &userSource{withoutDB: true, server: map[string]string{"cached": "C", "a": "A", "b": "B"}}
 	c := s.cache()
 	c.Store("cached", cachedUser{"cached", "C"})
 	if _, err := c.BatchFetch(context.Background(), []string{"cached", "a", "b"}); err != nil {
 		t.Fatal(err)
 	}
-	check(t, "queried keys", s.srvCalls, [][]string{{"cached", "a", "b", "cached", "a", "b"}})
+	check(t, "queried keys", s.srvCalls, [][]string{{"a", "b"}})
 }
 
 func TestUserCache_UnknownUsersAreLeftOut(t *testing.T) {
