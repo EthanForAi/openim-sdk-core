@@ -457,9 +457,8 @@ func TestLogin_InterruptedMessagesAreMarkedAsFailed(t *testing.T) {
 	equal(t, "messages still marked as sending", []any{len(left), err}, []any{0, nil})
 }
 
-// KNOWN ISSUE, current behavior. The arguments of every call are logged, so the login token ends up in the log file that
-// UploadLogs sends to the server. Right behavior: the token is masked, as InitSDK does for the proxy URL.
-func TestKnownIssue_TokenIsWrittenToTheLog(t *testing.T) {
+// UploadLogs sends the log files to the server.
+func TestLogin_TokenIsNotWrittenToTheLog(t *testing.T) {
 	s := newSession(t, func(c *sdk_struct.IMConfig) { c.LogLevel = 4 })
 	equal(t, "login", s.login("alice", "secret-test-token").ok, true)
 	s.expect("connecting", "success")
@@ -467,6 +466,7 @@ func TestKnownIssue_TokenIsWrittenToTheLog(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	logged := false
 	for _, name := range files {
 		f, err := os.Open(name)
 		if err != nil {
@@ -474,11 +474,14 @@ func TestKnownIssue_TokenIsWrittenToTheLog(t *testing.T) {
 		}
 		data, _ := io.ReadAll(f)
 		_ = f.Close()
+		logged = logged || len(data) > 0
 		if strings.Contains(string(data), "secret-test-token") {
-			return
+			t.Errorf("the token is in %s", filepath.Base(name))
 		}
 	}
-	t.Fatal("the token is not in the log, the issue is fixed")
+	if !logged {
+		t.Fatal("nothing was logged, the check proves nothing")
+	}
 }
 
 // An app may log in again as soon as it sees the status, for example after OnUserTokenExpired.
