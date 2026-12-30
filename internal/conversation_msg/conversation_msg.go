@@ -2,7 +2,6 @@ package conversation_msg
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -306,6 +305,9 @@ func (c *Conversation) doMsgNew(c2v common.Cmd2Value) {
 			}
 
 			if !isNotPrivate {
+				if msg.AttachedInfoElem == nil { // the sender did not have to fill it in
+					msg.AttachedInfoElem = &sdk_struct.AttachedInfoElem{}
+				}
 				msg.AttachedInfoElem.IsPrivateChat = true
 			}
 			if conversationID == "" {
@@ -565,6 +567,13 @@ func (c *Conversation) doMsgSyncByReinstalled(c2v common.Cmd2Value) {
 				continue
 			}
 
+			if !utils.GetSwitchFromOptions(v.Options, constant.IsNotPrivate) {
+				if msg.AttachedInfoElem == nil {
+					msg.AttachedInfoElem = &sdk_struct.AttachedInfoElem{}
+				}
+				msg.AttachedInfoElem.IsPrivateChat = true
+			}
+
 			if conversationID == "" {
 				log.ZError(ctx, "conversationID is empty", errors.New("conversationID is empty"), "msg", msg)
 				continue
@@ -648,11 +657,11 @@ func (c *Conversation) diff(ctx context.Context, local, generated, cc, nc map[st
 		}
 	}
 	if err := c.batchAddFaceURLAndName(ctx, newConversations...); err != nil {
+		// The messages are stored anyway, without a conversation the user would never see them.
 		log.ZError(ctx, "batchAddFaceURLAndName err", err, "conversations", newConversations)
-	} else {
-		for _, v := range newConversations {
-			nc[v.ConversationID] = v
-		}
+	}
+	for _, v := range newConversations {
+		nc[v.ConversationID] = v
 	}
 }
 
@@ -684,8 +693,8 @@ func (c *Conversation) batchUpdateMessageList(ctx context.Context, updateMsg map
 			log.ZError(ctx, "GetConversation err", err, "conversationID", conversationID)
 			continue
 		}
-		latestMsg := &sdk_struct.MsgStruct{}
-		if err := json.Unmarshal([]byte(conversation.LatestMsg), latestMsg); err != nil {
+		latestMsg, err := parseLatestMsg(conversation)
+		if err != nil {
 			log.ZError(ctx, "Unmarshal err", err, "conversationID",
 				conversationID, "latestMsg", conversation.LatestMsg, "messages", messages)
 			continue
@@ -936,7 +945,7 @@ func (c *Conversation) batchGetUserNameAndFaceURL(ctx context.Context, userIDs .
 	}
 
 	usersInfo, err := c.user.GetUsersInfoWithCache(ctx, notInFriend)
-	if err != nil {
+	if err != nil && !sdkerrs.ErrUserIDNotFound.Is(err) { // unknown users are missing in the result
 		return nil, err
 	}
 
