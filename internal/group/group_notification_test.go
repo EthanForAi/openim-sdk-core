@@ -302,16 +302,13 @@ func TestNotification_BadContent(t *testing.T) {
 }
 
 // KNOWN ISSUE, current behavior. A notification without a required field panics instead of returning an
-// error. Notifications run in the only goroutine that handles messages, and common.DoListener ends after a
-// panic, so nothing more arrives until the next login. For a transfer without group the nil check itself
-// reads the nil group.
+// error. common.DoListener drops the notification and goes on.
 func TestKnownIssue_IncompleteNotificationPanics(t *testing.T) {
 	tests := []struct {
 		name        string
 		contentType int32
 		tips        any
 	}{
-		{"owner transferred without group", constant.GroupOwnerTransferredNotification, &sdkws.GroupOwnerTransferredTips{}},
 		{"application without request", constant.JoinGroupApplicationNotification, &sdkws.JoinGroupApplicationTips{Group: grpInfo("g1")}},
 		{"quit without user", constant.MemberQuitNotification, &sdkws.MemberQuitTips{Group: grpInfo("g1")}},
 	}
@@ -328,6 +325,13 @@ func TestKnownIssue_IncompleteNotificationPanics(t *testing.T) {
 			}()
 			_ = f.notify(tt.contentType, tt.tips)
 		})
+	}
+}
+
+func TestOwnerTransferred_WithoutGroupIsAnError(t *testing.T) {
+	f := newGrpFixture(t)
+	if err := f.notify(constant.GroupOwnerTransferredNotification, &sdkws.GroupOwnerTransferredTips{}); err == nil {
+		t.Fatal("no error")
 	}
 }
 

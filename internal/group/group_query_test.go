@@ -298,20 +298,20 @@ func TestGroupMemberList_NegativeArgumentsAreRejected(t *testing.T) {
 	}
 }
 
-// KNOWN ISSUE, current behavior. The inner function's parameter hides the caller's exclusion list, so the
-// page itself is excluded from the query. All members of the page look missing, are fetched from the
-// server and inserted a second time, which fails on the unique key. The call works for no synced group.
-// It should return the members that joined in the time range, without the excluded ones.
-func TestKnownIssue_JoinTimeFilterFailsForLocalMembers(t *testing.T) {
+// Returns the members that joined in the time range, without the excluded ones.
+func TestGetGroupMemberListByJoinTimeFilter_LocalMembers(t *testing.T) {
 	f := newGrpFixture(t)
 	f.seedTeam()
 	f.allMembers(grpMember("g1", "owner", constant.GroupOwner), grpMember("g1", "admin", constant.GroupAdmin),
 		grpMember("g1", grpMe, constant.GroupOrdinaryUsers), grpMember("g1", "bob", constant.GroupOrdinaryUsers))
-	_, err := f.g.GetGroupMemberListByJoinTimeFilter(f.ctx, "g1", 0, 2, 0, 0, []string{"owner"})
-	if err == nil {
-		t.Fatal("no error: the filter works now, update this test")
+	members, err := f.g.GetGroupMemberListByJoinTimeFilter(f.ctx, "g1", 0, 2, 0, 0, []string{"owner"})
+	f.must(err)
+	f.equal("members", len(members), 2)
+	for _, m := range members {
+		if m.UserID == "owner" {
+			t.Error("the excluded member is returned")
+		}
 	}
-	f.equal("fetched although local, exclusion ignored", grpSent(f.api, api.GetGroupMembersInfo).UserIDs, []string{"owner", "admin"})
 }
 
 func TestGroupMembers_OnlyForJoinedGroups(t *testing.T) {

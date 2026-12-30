@@ -290,15 +290,14 @@ func TestReadFromAnotherDevice(t *testing.T) {
 	})
 }
 
-// KNOWN ISSUE, current behavior. A read notice must leave the messages after its position unread. In
-// a group the number is always set to 0, so a message that arrived in between looks read.
-func TestKnownIssue_GroupReadNoticeClearsNewerMessages(t *testing.T) {
+// A read notice leaves the messages after its position unread.
+func TestReadNotice_GroupKeepsNewerMessagesUnread(t *testing.T) {
 	t.Parallel()
 	e := newCmsgEnv(t)
 	e.seedStdGroup()
 	e.receive(cmsgGroup, cmsgData(cmsgGroup, cmsgPeer, 1), cmsgData(cmsgGroup, cmsgPeer, 2))
 	e.notify(cmsgReadNotice(cmsgSelf, cmsgGroup, 1))
-	cmsgEq(t, "unread", e.conv(cmsgGroup).UnreadCount, int32(0))
+	cmsgEq(t, "unread", e.conv(cmsgGroup).UnreadCount, int32(1))
 }
 
 func TestReadFromAnotherDevice_WithOwnMessagesInBetween(t *testing.T) {
@@ -342,15 +341,14 @@ func TestReadFromAnotherDevice_LastMessageIsAReadOwnOne(t *testing.T) {
 	cmsgEq(t, "read messages", e.readIDs(cmsgSingle), "m1,m3,m4")
 }
 
-// KNOWN ISSUE, current behavior. A receipt must mark the message in any case. When the conversation
-// has no preview, for example after it was hidden, the receipt is lost.
-func TestKnownIssue_ReceiptIsLostForAHiddenConversation(t *testing.T) {
+// A receipt marks the message also when the conversation has no preview, for example after it was hidden.
+func TestReadReceipt_HiddenConversation(t *testing.T) {
 	t.Parallel()
 	e := cmsgRevokeEnv(t)
 	e.must(e.c.HideConversation(e.ctx, cmsgSingle))
 	e.notify(cmsgReadNotice(cmsgPeer, cmsgSingle, 2, 2))
-	cmsgEq(t, "read messages", e.readIDs(cmsgSingle), "")
-	cmsgEq(t, "receipts", len(e.rec.of("ReadReceipt")), 0)
+	cmsgEq(t, "read messages", e.readIDs(cmsgSingle), "m2")
+	cmsgEq(t, "receipts", len(e.rec.of("ReadReceipt")), 1)
 }
 
 func TestTyping_Send(t *testing.T) {

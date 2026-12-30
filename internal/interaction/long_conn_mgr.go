@@ -29,7 +29,6 @@ import (
 	"time"
 
 	"github.com/golang/protobuf/proto"
-	"github.com/gorilla/websocket"
 
 	"github.com/openimsdk/openim-sdk-core/v3/open_im_sdk_callback"
 	"github.com/openimsdk/openim-sdk-core/v3/pkg/ccontext"
@@ -72,7 +71,6 @@ const (
 )
 
 var (
-	ErrChanClosed                = errors.New("send channel closed")
 	ErrConnClosed                = errors.New("conn has closed")
 	ErrNotSupportMessageProtocol = errors.New("not support message protocol")
 	ErrClientClosed              = errors.New("client actively close the connection")
@@ -93,12 +91,14 @@ type LongConnMgr struct {
 	conversationCh     chan common.Cmd2Value
 	loginMgrCh         chan common.Cmd2Value
 	closedErr          error
-	ctx                context.Context
-	IsCompression      bool
-	Syncer             *WsRespAsyn
-	encoder            Encoder
-	compressor         Compressor
-	reconnectStrategy  ReconnectStrategy
+	// done is closed when writePump ends, nobody reads from send after that.
+	done              chan struct{}
+	ctx               context.Context
+	IsCompression     bool
+	Syncer            *WsRespAsyn
+	encoder           Encoder
+	compressor        Compressor
+	reconnectStrategy ReconnectStrategy
 
 	mutex        sync.Mutex
 	IsBackground bool
@@ -148,6 +148,7 @@ func NewLongConnMgr(ctx context.Context, userOnline func(map[string][]int32), pu
 		sub:                newSubscription(),
 	}
 	l.send = make(chan Message, 10)
+	l.done = make(chan struct{})
 	l.conn = NewWebSocket(WebSocket)
 	l.connWrite = new(sync.Mutex)
 	l.ctx = ctx
@@ -160,13 +161,14 @@ func (c *LongConnMgr) RegisterSendOrder(lane ccontext.SendOrderLane, seq int64, 
 }
 
 // SkipSendOrder tells the write loop that the message with this number will not come, so that the next ones do not wait
-// for it. ctx must end when the user logs out.
+// for it. It gives up when the user logs out.
 func (c *LongConnMgr) SkipSendOrder(ctx context.Context, order *ccontext.SendOrderInfo) {
 	if ctx.Err() != nil {
 		return
 	}
 	select {
 	case <-ctx.Done():
+	case <-c.done:
 	case c.send <- Message{Order: order}:
 	}
 }
@@ -203,11 +205,19 @@ func (c *LongConnMgr) SendReqWaitResp(ctx context.Context, m proto.Message, reqI
 		Resp:  make(chan *GeneralWsResp, 1),
 		Order: orderInfo,
 	}
-	c.send <- msg
+	select {
+	case <-ctx.Done():
+		return sdkerrs.ErrCtxDeadline
+	case <-c.done:
+		return sdkerrs.ErrLoginOut
+	case c.send <- msg:
+	}
 	log.ZDebug(ctx, "send message to send channel success", "msg", m, "reqIdentifier", reqIdentifier)
 	select {
 	case <-ctx.Done():
 		return sdkerrs.ErrCtxDeadline
+	case <-c.done:
+		return sdkerrs.ErrLoginOut
 	case v, ok := <-msg.Resp:
 		if !ok {
 			return errors.New("response channel closed")
@@ -334,7 +344,7 @@ func (c *LongConnMgr) writePump(ctx context.Context) {
 
 	defer func() {
 		c.close()
-		close(c.send)
+		close(c.done)
 	}()
 	textLane := newLaneState(ccontext.SendOrderLaneText)
 	mediaLane := newLaneState(ccontext.SendOrderLaneMedia)
@@ -352,17 +362,7 @@ func (c *LongConnMgr) writePump(ctx context.Context) {
 			c.closedErr = ctx.Err()
 			log.ZInfo(c.ctx, "writePump done, sdk logout.....")
 			return
-		case message, ok := <-c.send:
-			if !ok {
-				// The hub closed the channel.
-				_ = c.conn.SetWriteDeadline(writeWait)
-				err := c.conn.WriteMessage(websocket.CloseMessage, []byte{})
-				if err != nil {
-					log.ZError(c.ctx, "send close message error", err)
-				}
-				c.closedErr = ErrChanClosed
-				return
-			}
+		case message := <-c.send:
 			c.processIncomingMessage(textLane, mediaLane, message)
 		case <-textTimer:
 			c.handleLaneTimeout(textLane)
