@@ -52,9 +52,8 @@ func (c *Conversation) revokeMessage(ctx context.Context, tips *sdkws.RevokeMsgT
 	var revokerNickname string
 	if tips.IsAdminRevoke || tips.SesstionType == constant.SingleChatType {
 		_, userName, err := c.getUserNameAndFaceURL(ctx, tips.RevokerUserID)
-		if err != nil {
-			log.ZError(ctx, "GetUserNameAndFaceURL failed", err, "tips", &tips)
-			return errs.Wrap(err)
+		if err != nil { // the message must be hidden even without the name
+			log.ZWarn(ctx, "GetUserNameAndFaceURL failed", err, "tips", &tips)
 		} else {
 			log.ZDebug(ctx, "revoker user name", "userName", userName)
 		}
@@ -130,10 +129,14 @@ func (c *Conversation) revokeMessage(ctx context.Context, tips *sdkws.RevokeMsgT
 
 	}
 	c.msgListener().OnNewRecvMessageRevoked(utils.StructToJsonString(m))
-	msgList, err := c.db.SearchAllMessageByContentType(ctx, conversation.ConversationID, constant.Quote)
-	if err != nil {
-		log.ZError(ctx, "SearchAllMessageByContentType failed", err, "tips", &tips)
-		return errs.Wrap(err)
+	var msgList []*model_struct.LocalChatLog
+	for _, contentType := range []int{constant.Quote, constant.AtText} {
+		msgs, err := c.db.SearchAllMessageByContentType(ctx, conversation.ConversationID, contentType)
+		if err != nil {
+			log.ZError(ctx, "SearchAllMessageByContentType failed", err, "tips", &tips)
+			return errs.Wrap(err)
+		}
+		msgList = append(msgList, msgs...)
 	}
 
 	for _, v := range msgList {
@@ -146,30 +149,45 @@ func (c *Conversation) revokeMessage(ctx context.Context, tips *sdkws.RevokeMsgT
 }
 
 func (c *Conversation) quoteMsgRevokeHandle(ctx context.Context, conversationID string, v *model_struct.LocalChatLog, revokedMsg sdk_struct.MessageRevoked) error {
-	s := sdk_struct.QuoteElem{}
 	if v.Content == "" {
 		return errs.New("Chat Log Content not found")
 	}
-
-	if err := utils.JsonStringToStruct(v.Content, &s); err != nil {
+	var quote sdk_struct.QuoteElem
+	var mention sdk_struct.AtTextElem
+	var elem any = &quote
+	if v.ContentType == constant.AtText {
+		elem = &mention
+	}
+	if err := utils.JsonStringToStruct(v.Content, elem); err != nil {
 		return errs.New("ChatLog content transfer failed.")
 	}
-
-	if s.QuoteMessage == nil {
-		return errs.New("QuoteMessage is nil").Wrap()
+	quoted := quote.QuoteMessage
+	if v.ContentType == constant.AtText {
+		quoted = mention.QuoteMessage
 	}
-	if s.QuoteMessage.ClientMsgID != revokedMsg.ClientMsgID {
+	if quoted == nil || quoted.ClientMsgID != revokedMsg.ClientMsgID {
 		return nil
 	}
 
-	s.QuoteMessage.Content = utils.StructToJsonString(revokedMsg)
-	s.QuoteMessage.ContentType = constant.RevokeNotification
-	v.Content = utils.StructToJsonString(s)
+	quoted.Content = utils.StructToJsonString(revokedMsg)
+	quoted.ContentType = constant.RevokeNotification
+	removeContentElems(quoted)
+	v.Content = utils.StructToJsonString(elem)
 	if err := c.db.UpdateMessageBySeq(ctx, conversationID, v); err != nil {
 		log.ZError(ctx, "UpdateMessage failed", err, "v", v)
 		return errs.Wrap(err)
 	}
+	if err := c.updateStreamConversationLatestMessage(ctx, conversationID, v); err != nil {
+		log.ZWarn(ctx, "update of the latest message failed", err, "conversationID", conversationID)
+	}
 	return nil
+}
+
+// removeContentElems removes the parsed content of a message.
+func removeContentElems(m *sdk_struct.MsgStruct) {
+	m.TextElem, m.CardElem, m.PictureElem, m.SoundElem, m.VideoElem, m.FileElem = nil, nil, nil, nil, nil, nil
+	m.MergeElem, m.AtTextElem, m.FaceElem, m.LocationElem, m.CustomElem, m.QuoteElem = nil, nil, nil, nil, nil, nil
+	m.NotificationElem, m.AdvancedTextElem, m.TypingElem, m.MarkdownTextElem, m.StreamElem = nil, nil, nil, nil, nil
 }
 
 func (c *Conversation) waitForMessageSyncSeq(ctx context.Context, conversationID, clientMsgID string) (*model_struct.LocalChatLog, error) {

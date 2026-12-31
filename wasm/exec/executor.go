@@ -110,7 +110,7 @@ func Exec(args ...interface{}) (output interface{}, err error) {
 			case js.TypeString:
 				interErr := utils.JsonStringToStruct(result[0].String(), &data)
 				if interErr != nil {
-					err = errs.WrapMsg(err, "return json unmarshal err from javascript")
+					err = errs.WrapMsg(interErr, "return json unmarshal err from javascript")
 				}
 			case js.TypeObject:
 				return result[0], nil

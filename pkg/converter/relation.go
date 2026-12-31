@@ -32,13 +32,13 @@ func ServerFriendToLocal(info *sdkws.FriendInfo) *model_struct.LocalFriend {
 	}
 	return &model_struct.LocalFriend{
 		OwnerUserID:    info.OwnerUserID,
-		FriendUserID:   info.FriendUser.UserID,
+		FriendUserID:   info.FriendUser.GetUserID(),
 		Remark:         info.Remark,
 		CreateTime:     info.CreateTime,
 		AddSource:      info.AddSource,
 		OperatorUserID: info.OperatorUserID,
-		Nickname:       info.FriendUser.Nickname,
-		FaceURL:        info.FriendUser.FaceURL,
+		Nickname:       info.FriendUser.GetNickname(),
+		FaceURL:        info.FriendUser.GetFaceURL(),
 		Ex:             info.Ex,
 		IsPinned:       info.IsPinned,
 	}
@@ -50,12 +50,12 @@ func ServerBlackToLocal(info *sdkws.BlackInfo) *model_struct.LocalBlack {
 	}
 	return &model_struct.LocalBlack{
 		OwnerUserID:    info.OwnerUserID,
-		BlockUserID:    info.BlackUserInfo.UserID,
+		BlockUserID:    info.BlackUserInfo.GetUserID(),
 		CreateTime:     info.CreateTime,
 		AddSource:      info.AddSource,
 		OperatorUserID: info.OperatorUserID,
-		Nickname:       info.BlackUserInfo.Nickname,
-		FaceURL:        info.BlackUserInfo.FaceURL,
+		Nickname:       info.BlackUserInfo.GetNickname(),
+		FaceURL:        info.BlackUserInfo.GetFaceURL(),
 		Ex:             info.Ex,
 	}
 }

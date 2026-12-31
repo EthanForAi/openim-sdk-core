@@ -57,9 +57,10 @@ func (c *Conversation) clearConversationFromLocalAndServer(ctx context.Context, 
 }
 
 func (c *Conversation) clearConversationAndDeleteAllMsg(ctx context.Context, conversationID string, markDelete bool, f func(ctx context.Context, conversationID string) error) error {
+	// The messages are deleted without the server too, only the read position there stays behind.
 	err := c.getConversationMaxSeqAndSetHasRead(ctx, conversationID)
 	if err != nil {
-		return err
+		log.ZWarn(ctx, "getConversationMaxSeqAndSetHasRead err", err, "conversationID", conversationID)
 	}
 	if markDelete {
 		err = c.db.MarkDeleteConversationAllMessages(ctx, conversationID)
@@ -94,22 +95,26 @@ func (c *Conversation) deleteAllMsgFromLocalAndServer(ctx context.Context) error
 
 // Delete all messages from the local
 func (c *Conversation) deleteAllMsgFromLocal(ctx context.Context, markDelete bool) error {
-	conversations, err := c.db.GetAllConversationListDB(ctx)
+	conversations, err := c.db.GetAllConversations(ctx) // hidden ones too
 	if err != nil {
 		return err
 	}
+	var errList []error
 	var successCids []string
 	log.ZDebug(ctx, "deleteAllMsgFromLocal", "conversations", conversations, "markDelete", markDelete)
 	for _, v := range conversations {
 		if err := c.clearConversationAndDeleteAllMsg(ctx, v.ConversationID, markDelete, c.db.ClearConversation); err != nil {
 			log.ZError(ctx, "clearConversation err", err, "conversationID", v.ConversationID)
+			errList = append(errList, err)
 			continue
 		}
-		successCids = append(successCids, v.ConversationID)
+		if v.LatestMsgSendTime != 0 {
+			successCids = append(successCids, v.ConversationID)
+		}
 	}
 	c.doUpdateConversation(common.Cmd2Value{Value: common.UpdateConNode{Action: constant.ConChange, Args: successCids}})
 	c.doUpdateConversation(common.Cmd2Value{Value: common.UpdateConNode{Action: constant.TotalUnreadMessageChanged}})
-	return nil
+	return errors.Join(errList...)
 
 }
 
@@ -143,6 +148,9 @@ func (c *Conversation) deleteMessageFromLocal(ctx context.Context, conversationI
 	s, err := c.db.GetMessage(ctx, conversationID, clientMsgID)
 	if err != nil {
 		return err
+	}
+	if s.Status == constant.MsgStatusHasDeleted {
+		return nil
 	}
 
 	if err := c.db.UpdateColumnsMessage(ctx, conversationID, clientMsgID, map[string]interface{}{"status": constant.MsgStatusHasDeleted}); err != nil {

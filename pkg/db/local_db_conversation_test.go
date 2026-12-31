@@ -160,9 +160,7 @@ func TestLocalDBConversation_BatchInsertAroundBatchSize(t *testing.T) {
 	ldbNoErr(t, ldbNew(t).BatchInsertConversationList(ctx, nil))
 }
 
-// KNOWN ISSUE, current behavior. Batches are not in one transaction, so a failure in a later batch leaves the earlier
-// ones stored. Right behavior: BatchInsertConversationList stores all rows or none.
-func TestKnownIssue_LocalDBConversationBatchInsertIsNotAtomic(t *testing.T) {
+func TestLocalDBConversation_BatchInsertStoresAllRowsOrNone(t *testing.T) {
 	ctx := context.Background()
 	d := ldbNew(t)
 	rows := make([]*ldbConvRow, batchSize+1)
@@ -175,7 +173,7 @@ func TestKnownIssue_LocalDBConversationBatchInsertIsNotAtomic(t *testing.T) {
 	}
 	ids, err := d.GetAllConversationIDList(ctx)
 	ldbNoErr(t, err)
-	ldbEqual(t, "rows left behind", len(ids), batchSize)
+	ldbEqual(t, "rows left behind", len(ids), 0)
 }
 
 func TestLocalDBConversation_UpdateOrCreate(t *testing.T) {
@@ -233,7 +231,6 @@ func TestLocalDBConversation_UpdatingMissingRowFails(t *testing.T) {
 		"BatchUpdateConversationList":       func() error { return d.BatchUpdateConversationList(ctx, []*ldbConvRow{none}) },
 		"UpdateColumnsConversation":         func() error { return d.UpdateColumnsConversation(ctx, "none", map[string]any{"ex": "x"}) },
 		"ResetConversation":                 func() error { return d.ResetConversation(ctx, "none") },
-		"ResetAllConversation":              func() error { return d.ResetAllConversation(ctx) },
 		"ClearConversation":                 func() error { return d.ClearConversation(ctx, "none") },
 		"SetConversationDraftDB":            func() error { return d.SetConversationDraftDB(ctx, "none", "x") },
 		"RemoveConversationDraft":           func() error { return d.RemoveConversationDraft(ctx, "none", "") },
@@ -254,14 +251,30 @@ func TestLocalDBConversation_UpdatingMissingRowFails(t *testing.T) {
 	ldbEqual(t, "rows created by failed updates", len(ids), 0)
 }
 
-// KNOWN ISSUE, current behavior. gorm refuses an update without a condition and the reason is hidden behind "no update".
-// Right behavior: the non-zero fields are written to every conversation.
-func TestKnownIssue_LocalDBUpdateAllConversationNeverUpdates(t *testing.T) {
+func TestLocalDBConversation_UpdateAll(t *testing.T) {
+	ctx := context.Background()
+	d := ldbNew(t)
+	ldbSeedConvs(t, d, &ldbConvRow{ConversationID: "a", ShowName: "A"}, &ldbConvRow{ConversationID: "b"})
+	ldbNoErr(t, d.UpdateAllConversation(ctx, &ldbConvRow{Ex: "x"}))
+	ldbEqual(t, "a", ldbGetConv(t, d, "a").ShowName+ldbGetConv(t, d, "a").Ex, "Ax")
+	ldbEqual(t, "b", ldbGetConv(t, d, "b").Ex, "x")
+	if err := d.UpdateAllConversation(ctx, &ldbConvRow{ConversationID: "a", Ex: "y"}); err == nil {
+		t.Error("accepted a single conversation")
+	}
+}
+
+func TestLocalDBConversation_ResetAllWithoutConversations(t *testing.T) {
+	ldbNoErr(t, ldbNew(t).ResetAllConversation(context.Background()))
+}
+
+func TestLocalDBConversation_BatchUpdateContinuesAfterAMissingRow(t *testing.T) {
 	ctx := context.Background()
 	d := ldbNew(t)
 	ldbSeedConvs(t, d, &ldbConvRow{ConversationID: "a"}, &ldbConvRow{ConversationID: "b"})
-	ldbWantErr(t, d.UpdateAllConversation(ctx, &ldbConvRow{Ex: "x"}), "no update")
-	ldbEqual(t, "ex", ldbGetConv(t, d, "a").Ex, "")
+	err := d.BatchUpdateConversationList(ctx, []*ldbConvRow{{ConversationID: "a", Ex: "x"}, {ConversationID: "none", Ex: "x"}, {ConversationID: "b", Ex: "x"}})
+	ldbWantErr(t, err, "no update")
+	ldbEqual(t, "a", ldbGetConv(t, d, "a").Ex, "x")
+	ldbEqual(t, "b", ldbGetConv(t, d, "b").Ex, "x")
 }
 
 func TestLocalDBConversation_UpdateAllRejectsSingleConversation(t *testing.T) {
@@ -343,9 +356,7 @@ func TestLocalDBConversation_UnreadArithmetic(t *testing.T) {
 	ldbEqual(t, "other", ldbGetConv(t, d, "other").UnreadCount, int32(8))
 }
 
-// KNOWN ISSUE, current behavior. A failed update returns without rolling back, so the transaction keeps its connection
-// and lock. The pool has 3 connections. Right behavior: the transaction is rolled back and nothing is leaked.
-func TestKnownIssue_LocalDBDecrUnreadLeaksConnectionWhenUpdateFails(t *testing.T) {
+func TestLocalDBConversation_FailedDecrUnreadReleasesTheConnection(t *testing.T) {
 	ctx := context.Background()
 	d := ldbNew(t)
 	ldbSeedConvs(t, d, &ldbConvRow{ConversationID: "c", UnreadCount: 5})
@@ -356,7 +367,7 @@ func TestKnownIssue_LocalDBDecrUnreadLeaksConnectionWhenUpdateFails(t *testing.T
 	if err := d.DecrConversationUnreadCount(ctx, "c", 1); err == nil {
 		t.Fatal("failed update reported success")
 	}
-	ldbEqual(t, "connections in use after", pool.Stats().InUse, 1)
+	ldbEqual(t, "connections in use after", pool.Stats().InUse, 0)
 }
 
 func TestLocalDBConversation_TotalUnread(t *testing.T) {

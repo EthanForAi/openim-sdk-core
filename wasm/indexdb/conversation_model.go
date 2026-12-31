@@ -19,6 +19,7 @@ package indexdb
 
 import (
 	"context"
+	"errors"
 
 	"github.com/openimsdk/openim-sdk-core/v3/pkg/db/model_struct"
 	"github.com/openimsdk/openim-sdk-core/v3/pkg/utils"
@@ -221,6 +222,10 @@ func (i *LocalConversations) UpdateConversation(ctx context.Context, c *model_st
 		UpdateUnreadCountTime: c.UpdateUnreadCountTime,
 		AttachedInfo:          c.AttachedInfo,
 		Ex:                    c.Ex,
+		MaxSeq:                c.MaxSeq,
+		MinSeq:                c.MinSeq,
+		MsgDestructTime:       c.MsgDestructTime,
+		IsMsgDestruct:         c.IsMsgDestruct,
 	}
 	_, err := exec.Exec(c.ConversationID, utils.StructToJsonString(tempLocalConversation))
 	return err
@@ -240,20 +245,21 @@ func (i *LocalConversations) UpdateConversationForSync(ctx context.Context, c *m
 		BurnDuration:          c.BurnDuration,
 		AttachedInfo:          c.AttachedInfo,
 		Ex:                    c.Ex,
+		MsgDestructTime:       c.MsgDestructTime,
+		IsMsgDestruct:         c.IsMsgDestruct,
 	}
 	_, err := exec.Exec(c.ConversationID, utils.StructToJsonString(tempLocalConversation))
 	return err
 }
 
 func (i *LocalConversations) BatchUpdateConversationList(ctx context.Context, conversationList []*model_struct.LocalConversation) error {
+	var failed error
 	for _, v := range conversationList {
-		err := i.UpdateConversation(ctx, v)
-		if err != nil {
-			return errs.WrapMsg(err, "BatchUpdateConversationList failed")
+		if err := i.UpdateConversation(ctx, v); err != nil {
+			failed = errors.Join(failed, err)
 		}
-
 	}
-	return nil
+	return errs.WrapMsg(failed, "BatchUpdateConversationList failed")
 }
 
 func (i *LocalConversations) ConversationIfExists(ctx context.Context, conversationID string) (bool, error) {

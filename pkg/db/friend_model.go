@@ -101,18 +101,18 @@ func (d *DataBase) SearchFriendList(ctx context.Context, keyword string, isSearc
 	var args []any
 
 	if isSearchUserID {
-		conditions = append(conditions, "friend_user_id LIKE ?")
-		args = append(args, "%"+keyword+"%")
+		conditions = append(conditions, "friend_user_id LIKE ? ESCAPE '\\'")
+		args = append(args, likePattern(keyword))
 	}
 
 	if isSearchNickname {
-		conditions = append(conditions, "name LIKE ?")
-		args = append(args, "%"+keyword+"%")
+		conditions = append(conditions, "name LIKE ? ESCAPE '\\'")
+		args = append(args, likePattern(keyword))
 	}
 
 	if isSearchRemark {
-		conditions = append(conditions, "remark LIKE ?")
-		args = append(args, "%"+keyword+"%")
+		conditions = append(conditions, "remark LIKE ? ESCAPE '\\'")
+		args = append(args, likePattern(keyword))
 	}
 
 	if len(conditions) > 0 {

@@ -640,6 +640,21 @@ func TestSendOrder_MissingMessageIsSkippedAfterTheTimeout(t *testing.T) {
 	f.c.handleLaneTimeout(f.media) // an empty lane must not loop
 }
 
+func TestSendOrder_SkippedNumberDoesNotHoldTheLane(t *testing.T) {
+	f := newLaneFixture(t)
+	f.submit("t2", inLane(ccontext.SendOrderLaneText, 2))
+	f.c.SkipSendOrder(f.ctx, inLane(ccontext.SendOrderLaneText, 1))
+	f.c.processIncomingMessage(f.text, f.media, recvOrFail(t, f.c.send, "the skip"))
+	assertEqual(t, "sent", f.sent, []string{"t2"})
+	assertEqual(t, "still waiting", f.text.active, false)
+	f.submit("t3", inLane(ccontext.SendOrderLaneText, 3))
+	assertEqual(t, "sent", f.sent, []string{"t2", "t3"})
+	ended, cancel := context.WithCancel(f.ctx)
+	cancel()
+	f.c.SkipSendOrder(ended, inLane(ccontext.SendOrderLaneText, 4)) // must not block after the logout
+	assertEqual(t, "queued", len(f.c.send), 0)
+}
+
 // ---- incoming frames ----
 
 func TestHandleMessage_AnswersReachTheRequestForEveryRequestType(t *testing.T) {

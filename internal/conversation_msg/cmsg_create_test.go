@@ -409,30 +409,35 @@ func cmsgQuoteCreators(e *cmsgEnv) map[string]func(qs *sdk_struct.MsgStruct) *sd
 	}
 }
 
-// KNOWN ISSUE, current behavior. Quoting a quote should drop the inner quotation, as the
-// "Avoid nested references" comment says. The inner element stays, so every level is sent again.
-func TestKnownIssue_QuotingAQuoteKeepsTheNestedMessage(t *testing.T) {
+func TestQuotingAQuoteDropsTheNestedMessage(t *testing.T) {
 	t.Parallel()
 	e := newCmsgEnv(t)
 	for name, create := range cmsgQuoteCreators(e) {
 		t.Run(name, func(t *testing.T) {
 			got := create(&sdk_struct.MsgStruct{ContentType: constant.Quote, QuoteElem: &sdk_struct.QuoteElem{Text: "middle",
 				QuoteMessage: &sdk_struct.MsgStruct{ClientMsgID: "oldest"}}})
-			if got.QuoteElem == nil || got.QuoteElem.QuoteMessage.ClientMsgID != "oldest" {
-				t.Errorf("nested quote is gone, the issue looks fixed: %+v", got.QuoteElem)
+			if got.ContentType != constant.Text || got.TextElem.Content != "middle" || got.QuoteElem != nil {
+				t.Errorf("quoted message = %+v", got)
+			}
+			got = create(&sdk_struct.MsgStruct{ContentType: constant.Quote})
+			if got.ContentType != constant.Text || got.TextElem.Content != "" {
+				t.Errorf("quote without content = %+v", got)
 			}
 		})
 	}
 }
 
-// KNOWN ISSUE, current behavior. A quotation without a message should be rejected with an error.
-// Creating it panics instead.
-func TestKnownIssue_NilQuotedMessagePanics(t *testing.T) {
+func TestNilQuotedOrForwardedMessageIsRefused(t *testing.T) {
 	t.Parallel()
 	e := newCmsgEnv(t)
-	cmsgWantPanic(t, func() { _, _ = e.c.CreateQuoteMessage(e.ctx, "x", nil) })
-	cmsgWantPanic(t, func() { _, _ = e.c.CreateAdvancedQuoteMessage(e.ctx, "x", nil, nil) })
-	cmsgWantPanic(t, func() { _, _ = e.c.CreateForwardMessage(e.ctx, nil) })
+	for name, create := range map[string]func() (*sdk_struct.MsgStruct, error){
+		"quote":          func() (*sdk_struct.MsgStruct, error) { return e.c.CreateQuoteMessage(e.ctx, "x", nil) },
+		"advanced quote": func() (*sdk_struct.MsgStruct, error) { return e.c.CreateAdvancedQuoteMessage(e.ctx, "x", nil, nil) },
+		"forward":        func() (*sdk_struct.MsgStruct, error) { return e.c.CreateForwardMessage(e.ctx, nil) },
+	} {
+		_, err := create()
+		cmsgEq(t, name, cmsgErrCode(err), sdkerrs.ArgsError)
+	}
 }
 
 func cmsgWantPanic(t *testing.T, f func()) {
@@ -445,39 +450,39 @@ func cmsgWantPanic(t *testing.T, f func()) {
 	f()
 }
 
-// KNOWN ISSUE, current behavior. The snapshot is optional, the code below the copy step handles an
-// empty path. Copying the empty path fails first, so a video without a snapshot cannot be created.
-func TestKnownIssue_VideoFromFullPathNeedsSnapshot(t *testing.T) {
+func TestVideoFromFullPathWithoutSnapshot(t *testing.T) {
 	t.Parallel()
 	e := newCmsgEnv(t)
 	video := cmsgFile(t, t.TempDir(), "v.mp4", "v")
-	if m, err := e.c.CreateVideoMessageFromFullPath(e.ctx, video, "video/mp4", 1, ""); err == nil {
-		t.Errorf("got %v, the issue looks fixed", m)
+	m, err := e.c.CreateVideoMessageFromFullPath(e.ctx, video, "video/mp4", 1, "")
+	e.must(err)
+	cmsgEq(t, "size", m.VideoElem.VideoSize, int64(1))
+	cmsgEq(t, "snapshot", m.VideoElem.SnapshotPath, "")
+	if _, err := e.c.CreateVideoMessageFromFullPath(e.ctx, video, "video/mp4", 1, "/missing.png"); err == nil {
+		t.Error("no error for a missing snapshot file")
 	}
 }
 
-// KNOWN ISSUE, current behavior. SoundType is a media type such as "audio/mp3", which
-// CreateSoundMessage produces. The full path variant returns the bare extension with its original
-// case, and the upload then uses it as the content type.
-func TestKnownIssue_SoundTypeFromFullPathIsNotAMediaType(t *testing.T) {
+func TestSoundTypeFromFullPathIsAMediaType(t *testing.T) {
 	t.Parallel()
 	e := newCmsgEnv(t)
-	m, err := e.c.CreateSoundMessageFromFullPath(e.ctx, cmsgFile(t, t.TempDir(), "a.MP3", "x"), 1)
-	e.must(err)
-	cmsgEq(t, "type", m.SoundElem.SoundType, "MP3")
+	for file, want := range map[string]string{"a.MP3": "audio/mp3", "noext": ""} {
+		m, err := e.c.CreateSoundMessageFromFullPath(e.ctx, cmsgFile(t, t.TempDir(), file, "x"), 1)
+		e.must(err)
+		cmsgEq(t, "type", m.SoundElem.SoundType, want)
+	}
 }
 
-// KNOWN ISSUE, current behavior. The picture size is read from the file but not copied into the
-// message, so receivers see 0 and the sender cannot tell large pictures from small ones.
-func TestKnownIssue_PictureSizeIsZero(t *testing.T) {
+func TestPictureSizeIsTheFileSize(t *testing.T) {
 	t.Parallel()
 	e := newCmsgEnv(t)
 	m, err := e.c.CreateImageMessageFromFullPath(e.ctx, cmsgPNG(t, t.TempDir(), "a.png", 3, 3))
 	e.must(err)
-	cmsgPNG(t, e.dir, "b.png", 3, 3)
+	fi, err := os.Stat(cmsgPNG(t, e.dir, "b.png", 3, 3))
+	e.must(err)
 	rel, err := e.c.CreateImageMessage(e.ctx, "b.png")
 	e.must(err)
-	cmsgEq(t, "size", m.PictureElem.SourcePicture.Size, int64(0))
-	cmsgEq(t, "relative size", rel.PictureElem.SourcePicture.Size, int64(0))
-	cmsgEq(t, "estimated size", estimateMediaSize(m), int64(0))
+	cmsgEq(t, "size", m.PictureElem.SourcePicture.Size, fi.Size())
+	cmsgEq(t, "relative size", rel.PictureElem.SourcePicture.Size, fi.Size())
+	cmsgEq(t, "estimated size", estimateMediaSize(m), fi.Size())
 }

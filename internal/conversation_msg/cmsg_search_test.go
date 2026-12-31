@@ -213,44 +213,63 @@ func TestSearch_FilterByElement(t *testing.T) {
 	}
 }
 
-// KNOWN ISSUE, current behavior. Forwarded records that match only in a field that is not shown must
-// be dropped, like any other type. The result of the check on the merged messages is not used.
-func TestKnownIssue_MergedRecordWithoutMatchIsFound(t *testing.T) {
+func TestSearch_MergedRecords(t *testing.T) {
 	t.Parallel()
 	e := newCmsgEnv(t)
 	e.seedConv(cmsgSingle, nil)
 	e.seedMsgs(cmsgSingle, cmsgContent(cmsgLog(cmsgSingle, cmsgPeer, 1), constant.Merger, `{"title":"records","multiMessage":[{"contentType":101,"textElem":{"content":"pear"}}]}`))
-	got, err := e.c.SearchLocalMessages(e.ctx, &sdk.SearchLocalMessagesParams{KeywordList: []string{"textElem"}, MessageTypeList: []int{constant.Merger}})
-	e.must(err)
-	cmsgEq(t, "found", cmsgFound(got), cmsgSingle+":m1")
+	for keyword, want := range map[string]string{"textElem": "", "pear": cmsgSingle + ":m1", "records": cmsgSingle + ":m1"} {
+		got, err := e.c.SearchLocalMessages(e.ctx, &sdk.SearchLocalMessagesParams{KeywordList: []string{keyword}, MessageTypeList: []int{constant.Merger}})
+		e.must(err)
+		cmsgEq(t, "found with "+keyword, cmsgFound(got), want)
+	}
 }
 
-// KNOWN ISSUE, current behavior. Asking for quotes in one conversation must search quotes. A keyword
-// search there supports only text, mentions and files, and silently searches those instead.
-func TestKnownIssue_KeywordSearchReplacesUnsupportedTypes(t *testing.T) {
+func TestSearch_KeywordInTheRequestedTypesOfOneConversation(t *testing.T) {
 	t.Parallel()
 	e := cmsgSearchEnv(t)
 	e.seedMsgs(cmsgSingle, cmsgContent(cmsgLog(cmsgSingle, cmsgPeer, 9), constant.Quote, `{"text":"green tea","quoteMessage":{}}`))
-	got, err := e.c.SearchLocalMessages(e.ctx, &sdk.SearchLocalMessagesParams{ConversationID: cmsgSingle, KeywordList: []string{"green"},
-		MessageTypeList: []int{constant.Quote}, PageIndex: 1, Count: 10})
-	e.must(err)
-	cmsgEq(t, "found", cmsgFound(got), cmsgSingle+":m2")
+	for _, tt := range []struct {
+		types []int
+		want  string
+	}{{[]int{constant.Quote}, cmsgSingle + ":m9"}, {[]int{constant.Quote, constant.Text}, cmsgSingle + ":m9,m2"},
+		{[]int{constant.Picture}, ""}, {nil, cmsgSingle + ":m2"}} {
+		got, err := e.c.SearchLocalMessages(e.ctx, &sdk.SearchLocalMessagesParams{ConversationID: cmsgSingle, KeywordList: []string{"green"},
+			MessageTypeList: tt.types, PageIndex: 1, Count: 10})
+		e.must(err)
+		cmsgEq(t, fmt.Sprint("found in ", tt.types), cmsgFound(got), tt.want)
+	}
 }
 
-// KNOWN ISSUE, current behavior. A quote without a quoted message must be skipped when it does not
-// match. The search panics, so one such message from any sender breaks the search.
-func TestKnownIssue_SearchPanicsOnQuoteWithoutMessage(t *testing.T) {
+// The sender decides what a message contains, so incomplete ones must not break the search.
+func TestSearch_IncompleteMessagesAreSkipped(t *testing.T) {
 	t.Parallel()
 	e := newCmsgEnv(t)
 	e.seedConv(cmsgSingle, nil)
-	e.receive(cmsgSingle, func() *sdkws.MsgData {
-		m := cmsgData(cmsgSingle, cmsgPeer, 1)
-		m.ContentType, m.Content = constant.Quote, []byte(`{"text":"x"}`)
-		return m
-	}())
-	cmsgWantPanic(t, func() {
-		_, _ = e.c.SearchLocalMessages(e.ctx, &sdk.SearchLocalMessagesParams{KeywordList: []string{"tex"}, MessageTypeList: []int{constant.Quote}})
-	})
+	var types []int
+	var list []*sdkws.MsgData
+	for _, content := range []struct {
+		contentType int32
+		content     string
+	}{
+		{constant.Quote, `{"text":"x"}`},
+		{constant.Quote, `{"text":"x","quoteMessage":{"contentType":101}}`},
+		{constant.Quote, `{"text":"x","quoteMessage":{"contentType":114}}`},
+		{constant.Merger, `{"title":"x text","multiMessage":[null,{"contentType":107},{"contentType":106},{"contentType":105},{"contentType":108},{"contentType":109},{"contentType":110}]}`},
+		{constant.Text, `null`}, {constant.AtText, `null`}, {constant.File, `null`}, {constant.Merger, `null`}, {constant.Quote, `null`},
+	} {
+		m := cmsgData(cmsgSingle, cmsgPeer, int64(len(list)+1))
+		m.ContentType, m.Content = content.contentType, []byte(content.content)
+		list, types = append(list, m), append(types, int(content.contentType))
+	}
+	e.receive(cmsgSingle, list...)
+	for _, keyword := range []string{"tex", "ul"} { // both are in the stored JSON
+		_, err := e.c.SearchLocalMessages(e.ctx, &sdk.SearchLocalMessagesParams{KeywordList: []string{keyword}, MessageTypeList: types})
+		e.must(err)
+	}
+	got, err := e.c.SearchLocalMessages(e.ctx, &sdk.SearchLocalMessagesParams{KeywordList: []string{"tex"}, MessageTypeList: types})
+	e.must(err)
+	cmsgEq(t, "found", cmsgFound(got), cmsgSingle+":m4")
 }
 
 func TestFindMessageList(t *testing.T) {

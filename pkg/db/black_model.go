@@ -65,7 +65,7 @@ func (d *DataBase) InsertBlack(ctx context.Context, black *model_struct.LocalBla
 func (d *DataBase) UpdateBlack(ctx context.Context, black *model_struct.LocalBlack) error {
 	d.mRWMutex.Lock()
 	defer d.mRWMutex.Unlock()
-	t := d.conn.WithContext(ctx).Updates(black)
+	t := d.conn.WithContext(ctx).Model(black).Select("*").Updates(*black)
 	if t.RowsAffected == 0 {
 		return errs.WrapMsg(errors.New("RowsAffected == 0"), "no update")
 	}

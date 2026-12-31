@@ -231,38 +231,34 @@ func (c *Conversation) doUpdateConversation(c2v common.Cmd2Value) {
 			c.ConversationListener().OnTotalUnreadMessageCountChanged(totalUnreadCount)
 		}
 	case constant.UpdateConFaceUrlAndNickName:
-		var lc model_struct.LocalConversation
+		var conversationID string
 		st := node.Args.(common.SourceIDAndSessionType)
 		log.ZInfo(ctx, "UpdateConFaceUrlAndNickName", "st", st)
 		switch st.SessionType {
 		case constant.SingleChatType:
-			lc.UserID = st.SourceID
-			lc.ConversationID = c.getConversationIDBySessionType(st.SourceID, constant.SingleChatType)
-			lc.ConversationType = constant.SingleChatType
+			conversationID = c.getConversationIDBySessionType(st.SourceID, constant.SingleChatType)
 		case constant.ReadGroupChatType:
-			conversationID, conversationType, err := c.getConversationTypeByGroupID(ctx, st.SourceID)
+			var err error
+			conversationID, _, err = c.getConversationTypeByGroupID(ctx, st.SourceID)
 			if err != nil {
 				return
 			}
-			lc.GroupID = st.SourceID
-			lc.ConversationID = conversationID
-			lc.ConversationType = conversationType
 		case constant.NotificationChatType:
-			lc.UserID = st.SourceID
-			lc.ConversationID = c.getConversationIDBySessionType(st.SourceID, constant.NotificationChatType)
-			lc.ConversationType = constant.NotificationChatType
+			conversationID = c.getConversationIDBySessionType(st.SourceID, constant.NotificationChatType)
 		default:
 			log.ZError(ctx, "not support sessionType", nil, "sessionType", st.SessionType)
 			return
 		}
-		lc.ShowName = st.Nickname
-		lc.FaceURL = st.FaceURL
-		err := c.db.UpdateConversation(ctx, &lc)
+		update := map[string]interface{}{"face_url": st.FaceURL} // empty when the avatar was removed
+		if st.Nickname != "" {
+			update["show_name"] = st.Nickname
+		}
+		err := c.db.UpdateColumnsConversation(ctx, conversationID, update)
 		if err != nil {
 			// log.Error("internal", "setConversationFaceUrlAndNickName database err:", err.Error())
 			return
 		}
-		c.doUpdateConversation(common.Cmd2Value{Value: common.UpdateConNode{ConID: lc.ConversationID, Action: constant.ConChange, Args: []string{lc.ConversationID}}})
+		c.doUpdateConversation(common.Cmd2Value{Value: common.UpdateConNode{ConID: conversationID, Action: constant.ConChange, Args: []string{conversationID}}})
 
 	case constant.UpdateLatestMessageReadState:
 		conversationID := node.ConID

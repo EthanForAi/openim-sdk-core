@@ -129,35 +129,34 @@ func TestStream_UnfinishedMessagesInHistoryAreFetched(t *testing.T) {
 	cmsgEq(t, "stored end", cmsgDecode[sdk_struct.StreamElem](t, e.message(cmsgSingle, "m1").Content).End, true)
 }
 
-// KNOWN ISSUE, current behavior. When fetching the text of a stream fails, the next look at the
-// history must try again. The message stays marked as being fetched, so it is never requested again.
-func TestKnownIssue_FailedStreamFetchIsNeverRepeated(t *testing.T) {
+func TestStream_FailedFetchIsRepeated(t *testing.T) {
 	t.Parallel()
 	e := cmsgStreamEnv(t)
 	e.api.on(cmsgStreamRoute, func([]byte) (any, error) { return nil, errs.NewCodeError(500, "down") })
-	err := e.c.streamHandler.syncStreamMsg(e.ctx, cmsgSingle, "m1", 1)
-	cmsgEq(t, "code", cmsgErrCode(err), 500)
 	e.history(false, "", 10)
-	cmsgEventually(t, "the first request", func() bool { return len(e.api.bodies(cmsgStreamRoute)) == 2 })
+	syncing := func() bool {
+		e.c.streamHandler.lock.Lock()
+		defer e.c.streamHandler.lock.Unlock()
+		sp, err := e.c.streamHandler.getMsg(e.ctx, cmsgSingle, "m1")
+		e.must(err)
+		return sp.Syncing
+	}
+	cmsgEventually(t, "the failure", func() bool { return len(e.api.bodies(cmsgStreamRoute)) == 1 && !syncing() })
+	e.api.on(cmsgStreamRoute, func([]byte) (any, error) { return &msg.GetStreamMsgResp{Packets: []string{"a", "b"}, End: true}, nil })
 	e.history(false, "", 10)
-	e.c.streamHandler.lock.Lock()
-	sp, err := e.c.streamHandler.getMsg(e.ctx, cmsgSingle, "m1")
-	e.must(err)
-	syncing := sp.Syncing
-	e.c.streamHandler.lock.Unlock()
-	cmsgEq(t, "still marked as being fetched", syncing, true)
+	cmsgEventually(t, "the text", func() bool { return e.packets() == "ab" })
 }
 
-// KNOWN ISSUE, current behavior. A late copy of an earlier notice must not remove later packets. The
-// text is cut at the start of the notice, so the end of the text disappears.
-func TestKnownIssue_LateStreamNoticeRemovesText(t *testing.T) {
+func TestStream_LateNoticeKeepsLaterText(t *testing.T) {
 	t.Parallel()
 	e := cmsgStreamEnv(t)
 	e.stream(0, false, "a")
 	e.stream(1, false, "b")
 	e.stream(2, false, "c")
 	e.stream(1, false, "b")
-	cmsgEq(t, "shown", e.packets(), "ab")
+	cmsgEq(t, "shown", e.packets(), "abc")
+	e.stream(2, true, "c", "d") // overlaps with the end
+	cmsgEq(t, "shown at the end", e.packets(), "abcd")
 }
 
 func cmsgModify(seq, count int64, content string) *sdkws.MsgData {
@@ -199,14 +198,12 @@ func TestModifyNotification_BrokenAttachedInfoIsReplaced(t *testing.T) {
 	cmsgEq(t, "stored", e.message(cmsgSingle, "m1").Content, `{"content":"new"}`)
 }
 
-// KNOWN ISSUE, current behavior. The callback must say who changed the message and when. The
-// conversion used for it leaves the attached info out.
-func TestKnownIssue_ModifiedCallbackHasNoModifier(t *testing.T) {
+func TestModifiedCallbackSaysWhoChangedTheMessage(t *testing.T) {
 	t.Parallel()
 	e := cmsgRevokeEnv(t)
 	e.notify(cmsgModify(3, 1, `{"content":"new"}`))
-	if a := cmsgDecode[sdk_struct.MsgStruct](t, e.rec.of("Modified")[0]).AttachedInfoElem; a != nil && a.LastModified != nil {
-		t.Errorf("last modified = %+v, the issue looks fixed", a.LastModified)
+	if a := cmsgDecode[sdk_struct.MsgStruct](t, e.rec.of("Modified")[0]).AttachedInfoElem; a == nil || a.LastModified == nil || a.LastModified.UserID != cmsgPeer {
+		t.Errorf("attached info = %+v", a)
 	}
 }
 
@@ -238,16 +235,14 @@ func TestStream_ReceivedPacketsAreKeptPerMessage(t *testing.T) {
 	cmsgEq(t, "texts", strings.Join(got, " "), "0 1 02")
 }
 
-// KNOWN ISSUE, current behavior. A stream message must keep its text after a reinstallation. The type
-// is not handled there, so the text is lost.
-func TestKnownIssue_ReinstallDropsStreamContent(t *testing.T) {
+func TestReinstallKeepsStreamContent(t *testing.T) {
 	t.Parallel()
 	e := newCmsgEnv(t)
 	e.seedConv(cmsgSingle, nil)
 	m := cmsgData(cmsgSingle, cmsgPeer, 1)
 	m.ContentType, m.Content = constant.Stream, []byte(`{"type":"ai","content":"hello","packets":[],"end":true}`)
 	e.reinstall(1, map[string]*sdkws.PullMsgs{cmsgSingle: {Msgs: []*sdkws.MsgData{m}}})
-	if row := e.message(cmsgSingle, "m1"); strings.Contains(row.Content, "hello") {
-		t.Errorf("content = %s, the issue looks fixed", row.Content)
+	if row := e.message(cmsgSingle, "m1"); row.Content != string(m.Content) {
+		t.Errorf("content = %s", row.Content)
 	}
 }

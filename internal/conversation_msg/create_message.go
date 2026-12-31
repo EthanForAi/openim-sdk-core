@@ -50,12 +50,8 @@ func (c *Conversation) CreateTextAtMessage(ctx context.Context, text string, use
 	if err != nil {
 		return nil, err
 	}
-	//Avoid nested references
 	if qs != nil {
-		if qs.ContentType == constant.Quote {
-			qs.ContentType = constant.Text
-			qs.TextElem = &sdk_struct.TextElem{Content: qs.QuoteElem.Text}
-		}
+		dropNestedQuote(qs)
 	}
 	s.AtTextElem = &sdk_struct.AtTextElem{
 		Text:         text,
@@ -93,17 +89,30 @@ func (c *Conversation) CreateCustomMessage(ctx context.Context, data, extension 
 	return &s, nil
 
 }
+
+// dropNestedQuote turns a quote into a plain text message, so that quotes do not contain quotes.
+func dropNestedQuote(qs *sdk_struct.MsgStruct) {
+	if qs.ContentType != constant.Quote {
+		return
+	}
+	qs.ContentType = constant.Text
+	qs.TextElem = &sdk_struct.TextElem{}
+	if qs.QuoteElem != nil {
+		qs.TextElem.Content = qs.QuoteElem.Text
+		qs.QuoteElem = nil
+	}
+}
+
 func (c *Conversation) CreateQuoteMessage(ctx context.Context, text string, qs *sdk_struct.MsgStruct) (*sdk_struct.MsgStruct, error) {
+	if qs == nil {
+		return nil, sdkerrs.ErrArgs
+	}
 	s := sdk_struct.MsgStruct{}
 	err := c.initBasicInfo(ctx, &s, constant.UserMsgType, constant.Quote)
 	if err != nil {
 		return nil, err
 	}
-	//Avoid nested references
-	if qs.ContentType == constant.Quote {
-		qs.ContentType = constant.Text
-		qs.TextElem = &sdk_struct.TextElem{Content: qs.QuoteElem.Text}
-	}
+	dropNestedQuote(qs)
 	s.QuoteElem = &sdk_struct.QuoteElem{
 		Text:         text,
 		QuoteMessage: qs,
@@ -112,17 +121,15 @@ func (c *Conversation) CreateQuoteMessage(ctx context.Context, text string, qs *
 
 }
 func (c *Conversation) CreateAdvancedQuoteMessage(ctx context.Context, text string, qs *sdk_struct.MsgStruct, messageEntities []*sdk_struct.MessageEntity) (*sdk_struct.MsgStruct, error) {
+	if qs == nil {
+		return nil, sdkerrs.ErrArgs
+	}
 	s := sdk_struct.MsgStruct{}
 	err := c.initBasicInfo(ctx, &s, constant.UserMsgType, constant.Quote)
 	if err != nil {
 		return nil, err
 	}
-	//Avoid nested references
-	if qs.ContentType == constant.Quote {
-		//qs.Content = qs.QuoteElem.Text
-		qs.ContentType = constant.Text
-		qs.TextElem = &sdk_struct.TextElem{Content: qs.QuoteElem.Text}
-	}
+	dropNestedQuote(qs)
 	s.QuoteElem = &sdk_struct.QuoteElem{
 		Text:              text,
 		QuoteMessage:      qs,
@@ -153,14 +160,16 @@ func (c *Conversation) CreateVideoMessageFromFullPath(ctx context.Context, video
 	log.ZDebug(ctx, "videoFullPath dstFile", "videoFullPath", videoFullPath,
 		"dstFile", dstFile, "written", written)
 
-	dstFile = utils.FileTmpPath(snapshotFullPath, c.DataDir) //a->b
-	sWritten, err := utils.CopyFile(snapshotFullPath, dstFile)
-	if err != nil {
-		//log.Error("internal", "open file failed: ", err, snapshotFullPath)
-		return nil, err
+	if snapshotFullPath != "" {
+		dstFile = utils.FileTmpPath(snapshotFullPath, c.DataDir) //a->b
+		sWritten, err := utils.CopyFile(snapshotFullPath, dstFile)
+		if err != nil {
+			//log.Error("internal", "open file failed: ", err, snapshotFullPath)
+			return nil, err
+		}
+		log.ZDebug(ctx, "snapshotFullPath dstFile", "snapshotFullPath", snapshotFullPath,
+			"dstFile", dstFile, "sWritten", sWritten)
 	}
-	log.ZDebug(ctx, "snapshotFullPath dstFile", "snapshotFullPath", snapshotFullPath,
-		"dstFile", dstFile, "sWritten", sWritten)
 
 	s := sdk_struct.MsgStruct{}
 	err = c.initBasicInfo(ctx, &s, constant.UserMsgType, constant.Video)
@@ -244,6 +253,7 @@ func (c *Conversation) CreateImageMessageFromFullPath(ctx context.Context, image
 			Width:  imageInfo.Width,
 			Height: imageInfo.Height,
 			Type:   imageInfo.Type,
+			Size:   imageInfo.Size,
 		},
 	}
 	return &s, nil
@@ -270,7 +280,7 @@ func (c *Conversation) CreateSoundMessageFromFullPath(ctx context.Context, sound
 		SoundPath: soundPath,
 		Duration:  duration,
 		DataSize:  fi.Size(),
-		SoundType: strings.Replace(filepath.Ext(fi.Name()), ".", "", 1),
+		SoundType: soundType(fi.Name()),
 	}
 	return &s, nil
 }
@@ -293,6 +303,7 @@ func (c *Conversation) CreateImageMessage(ctx context.Context, imagePath string)
 			Width:  imageInfo.Width,
 			Height: imageInfo.Height,
 			Type:   imageInfo.Type,
+			Size:   imageInfo.Size,
 		},
 	}
 	return &s, nil
@@ -328,6 +339,14 @@ func (c *Conversation) CreateSoundMessageByURL(ctx context.Context, soundElem *s
 	}
 	return &s, nil
 }
+
+func soundType(fileName string) string {
+	if typ := strings.TrimPrefix(filepath.Ext(fileName), "."); typ != "" {
+		return "audio/" + strings.ToLower(typ)
+	}
+	return ""
+}
+
 func (c *Conversation) CreateSoundMessage(ctx context.Context, soundPath string, duration int64) (*sdk_struct.MsgStruct, error) {
 	s := sdk_struct.MsgStruct{}
 	err := c.initBasicInfo(ctx, &s, constant.UserMsgType, constant.Sound)
@@ -344,9 +363,7 @@ func (c *Conversation) CreateSoundMessage(ctx context.Context, soundPath string,
 		SoundPath: path,
 		Duration:  duration,
 		DataSize:  fi.Size(),
-	}
-	if typ := strings.Replace(filepath.Ext(fi.Name()), ".", "", 1); typ != "" {
-		s.SoundElem.SoundType = "audio/" + strings.ToLower(typ)
+		SoundType: soundType(fi.Name()),
 	}
 	return &s, nil
 }
@@ -464,6 +481,9 @@ func (c *Conversation) CreateFaceMessage(ctx context.Context, index int, data st
 }
 
 func (c *Conversation) CreateForwardMessage(ctx context.Context, s *sdk_struct.MsgStruct) (*sdk_struct.MsgStruct, error) {
+	if s == nil {
+		return nil, sdkerrs.ErrArgs
+	}
 	if s.Status != constant.MsgStatusSendSuccess {
 		log.ZError(ctx, "only send success message can be Forward",
 			errors.New("only send success message can be Forward"))

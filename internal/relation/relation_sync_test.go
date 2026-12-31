@@ -116,17 +116,14 @@ func TestFriendSync_ServerVersionReset(t *testing.T) {
 	f.wantVersion("f2/1", "carol")
 }
 
-// KNOWN ISSUE, current behavior. See TestKnownIssue_FullSyncToEmptyKeepsOldIDs in pkg/syncer. After a full
-// sync without friends the old IDs stay in the version record, so the paged friend list asks the server for
-// people who are no friends any more. The ID list should be empty.
-func TestKnownIssue_FullSyncToNoFriendsKeepsOldIDs(t *testing.T) {
+func TestFriendSync_FullSyncToNoFriendsEmptiesTheIDs(t *testing.T) {
 	f := newRelFixture(t)
 	f.seedFriends(relFriend("alice"))
 	f.allFriends()
 	f.friendsResp(&relation.GetIncrementalFriendsResp{VersionID: "f2", Version: 1, Full: true})
 	f.must(f.r.IncrSyncFriends(f.ctx))
 	f.equal("stored", f.storedFriends(), []string{})
-	f.wantVersion("f2/1", "alice")
+	f.wantVersion("f2/1")
 }
 
 func TestFriendSync_ErrorsKeepTheVersion(t *testing.T) {
@@ -229,9 +226,7 @@ func TestBlackSync_ReadsAllPages(t *testing.T) {
 	f.equal("pages", f.api.count(api.GetBlackList.Route()), 2)
 }
 
-// KNOWN ISSUE, current behavior. UpdateBlack skips empty fields, so an extension field that was emptied on
-// the server is never emptied locally, and every sync tries the same update again. It should become empty.
-func TestKnownIssue_EmptiedBlackFieldKeepsItsOldValue(t *testing.T) {
+func TestBlackSync_EmptiedFieldBecomesEmpty(t *testing.T) {
 	f := newRelFixture(t)
 	f.seedBlacks("bob")
 	emptied := relBlack("bob")
@@ -240,7 +235,7 @@ func TestKnownIssue_EmptiedBlackFieldKeepsItsOldValue(t *testing.T) {
 	f.must(f.r.SyncAllBlackList(f.ctx))
 	list, err := f.r.GetBlackList(f.ctx)
 	f.must(err)
-	f.equal("ex", list[0].Ex, "ex")
+	f.equal("ex", list[0].Ex, "")
 }
 
 func TestNotification_WhichOnesSyncTheFriends(t *testing.T) {
