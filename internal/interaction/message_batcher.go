@@ -55,13 +55,10 @@ func (b *MessageBatcher) Close() {
 }
 
 func (b *MessageBatcher) dispatch(ctxs []context.Context, messages *sdkws.PushMessages) {
-	if messages == nil || b.handler == nil {
-		return
-	}
-	if len(messages.Msgs) == 0 && len(messages.NotificationMsgs) == 0 {
-		return
-	}
-	b.handler(ctxs, messages)
+	b.mutex.Lock()
+	handler := b.handler
+	b.mutex.Unlock()
+	dispatch(handler, ctxs, messages)
 }
 
 func dispatch(handler func([]context.Context, *sdkws.PushMessages), ctxs []context.Context, messages *sdkws.PushMessages) {

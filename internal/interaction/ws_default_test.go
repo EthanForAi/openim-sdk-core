@@ -145,11 +145,8 @@ func TestWebsocket_ReadLimitAndDeadline(t *testing.T) {
 }
 
 // The whole life of a connection: login parameters, a request, a push, a lost connection with a restored
-// subscription, and logout. The loops share unsynchronized fields, which the race detector reports.
+// subscription, and logout.
 func TestConnection_EndToEnd(t *testing.T) {
-	if raceEnabled {
-		t.Skip("LongConnMgr.ctx and closedErr are accessed without a lock")
-	}
 	s := newWsServer(t)
 	f := newConnFixture(t)
 	f.c.conn = NewWebSocket(WebSocket)

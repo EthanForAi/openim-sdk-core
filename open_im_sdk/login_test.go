@@ -147,7 +147,7 @@ type session struct {
 func newSession(t *testing.T, change func(c *sdk_struct.IMConfig)) *session {
 	t.Helper()
 	if raceEnabled {
-		t.Skip("a running session shares fields between goroutines without a lock, for example LongConnMgr.ctx and closedErr")
+		t.Skip("a running session shares fields between goroutines without a lock, for example UserContext.loginMgrCh")
 	}
 	s := &session{fakeIM: newFakeIM(t), u: useContext(t, 0), rec: newConnRecorder(), dir: t.TempDir()}
 	raw := initConfig(t, func(c *sdk_struct.IMConfig) {
