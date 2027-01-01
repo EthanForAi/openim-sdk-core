@@ -23,10 +23,12 @@ import (
 	"sync"
 	"time"
 
+	"github.com/openimsdk/openim-sdk-core/v3/pkg/ccontext"
 	"github.com/openimsdk/openim-sdk-core/v3/pkg/common"
 	"github.com/openimsdk/openim-sdk-core/v3/pkg/constant"
 	"github.com/openimsdk/openim-sdk-core/v3/pkg/db/db_interface"
 	"github.com/openimsdk/openim-sdk-core/v3/pkg/db/model_struct"
+	"github.com/openimsdk/openim-sdk-core/v3/pkg/utils"
 	"github.com/openimsdk/openim-sdk-core/v3/sdk_struct"
 	"github.com/openimsdk/protocol/msg"
 	"github.com/openimsdk/protocol/sdkws"
@@ -41,6 +43,10 @@ const (
 	pullMsgGoroutineLimit = 10
 	maxConversations      = 500
 	synMaxConversations   = 100
+
+	// The server reports a new connection to its push service once per second. Messages stored before that are not
+	// pushed, so the seqs are compared once more after this time.
+	recheckAfterConnect = 3 * time.Second
 )
 
 // MsgSyncer is a central hub for message relay, responsible for sequential message gap pulling,
@@ -56,6 +62,8 @@ type MsgSyncer struct {
 	reinstalled            bool                  //true if the app was uninstalled and reinstalled
 	isSyncing              bool                  // indicates whether data is being synced
 	isSyncingLock          sync.Mutex            // lock for syncing state
+	recheckDelay           time.Duration         // time between a connection and the second comparison of the seqs
+	recheck                <-chan time.Time      // fires when that comparison is due, only used by DoListener
 }
 
 func (m *MsgSyncer) SetLoginUserID(loginUserID string) {
@@ -74,6 +82,7 @@ func NewMsgSyncer(conversationEventQueue, PushMsgAndMaxSeqCh chan common.Cmd2Val
 		PushMsgAndMaxSeqCh:     PushMsgAndMaxSeqCh,
 		conversationEventQueue: conversationEventQueue,
 		syncedMaxSeqs:          make(map[string]int64),
+		recheckDelay:           recheckAfterConnect,
 	}
 }
 
@@ -172,6 +181,13 @@ func (m *MsgSyncer) DoListener(ctx context.Context) {
 		select {
 		case cmd := <-m.PushMsgAndMaxSeqCh:
 			m.handlePushMsgAndEvent(cmd)
+			if cmd.Cmd == constant.CmdConnSuccesss {
+				m.recheck = time.After(m.recheckDelay) // replaces the one of an earlier connection
+			}
+		case <-m.recheck:
+			m.recheck = nil
+			m.handlePushMsgAndEvent(common.Cmd2Value{Cmd: constant.CmdRecheckSeqs,
+				Ctx: ccontext.WithOperationID(ctx, utils.OperationIDGenerator())})
 		case <-ctx.Done():
 			log.ZInfo(ctx, "msg syncer done, sdk logout.....")
 			return
@@ -213,6 +229,8 @@ func (m *MsgSyncer) handlePushMsgAndEvent(cmd common.Cmd2Value) {
 			log.ZWarn(cmd.Ctx, "invalid value type for IMMessageSync", nil, "cmd", cmd.Cmd, "value", cmd.Value)
 		}
 
+	case constant.CmdRecheckSeqs:
+		m.doRecheckSeqs(cmd.Ctx)
 	case constant.CmdPushMsg:
 		m.doPushMsg(cmd.Ctx, cmd.Value.(*sdkws.PushMessages))
 	}
@@ -479,6 +497,21 @@ func (m *MsgSyncer) doWakeupDataSync(ctx context.Context) {
 	} else {
 		log.ZDebug(ctx, "get max seq success", "resp", resp.MaxSeqs)
 	}
+	m.compareSeqsAndBatchSync(ctx, resp.MaxSeqs, defaultPullNums)
+}
+
+// doRecheckSeqs pulls the messages that were stored after the sync of a new connection, but were not pushed because the
+// server did not count the user as online yet.
+func (m *MsgSyncer) doRecheckSeqs(ctx context.Context) {
+	if m.reinstalled {
+		return // the first sync has failed and is repeated as a whole with the next connection
+	}
+	var resp sdkws.GetMaxSeqResp
+	if err := m.longConnMgr.SendReqWaitResp(ctx, &sdkws.GetMaxSeqReq{UserID: m.loginUserID}, constant.GetNewestSeq, &resp); err != nil {
+		log.ZWarn(ctx, "recheck max seq failed", err)
+		return
+	}
+	log.ZDebug(ctx, "recheck max seq success", "resp", resp.MaxSeqs)
 	m.compareSeqsAndBatchSync(ctx, resp.MaxSeqs, defaultPullNums)
 }
 

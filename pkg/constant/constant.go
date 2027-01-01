@@ -27,6 +27,7 @@ const (
 	CmdConnSuccesss   = "connSuccess"
 	CmdWakeUpDataSync = "wakeUpDataSync"
 	CmdIMMessageSync  = "imMessageSync"
+	CmdRecheckSeqs    = "recheckSeqs"
 	CmdLogOut         = "loginOut"
 )
 
