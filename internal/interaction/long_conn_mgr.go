@@ -90,15 +90,18 @@ type LongConnMgr struct {
 	pushMsgAndMaxSeqCh chan common.Cmd2Value
 	conversationCh     chan common.Cmd2Value
 	loginMgrCh         chan common.Cmd2Value
-	closedErr          error
 	// done is closed when writePump ends, nobody reads from send after that.
 	done              chan struct{}
-	ctx               context.Context
 	IsCompression     bool
 	Syncer            *WsRespAsyn
 	encoder           Encoder
 	compressor        Compressor
 	reconnectStrategy ReconnectStrategy
+
+	// Both are used by the read, write and heartbeat loops. No other lock is taken while stateMu is held.
+	stateMu   sync.Mutex
+	closedErr error           // why the connection was closed, for the log
+	ctx       context.Context // of the current connection
 
 	mutex        sync.Mutex
 	IsBackground bool
@@ -252,29 +255,29 @@ func (c *LongConnMgr) readPump(ctx context.Context, fgCtx context.Context) {
 	var lost chan struct{}
 	defer func() {
 		_ = c.closeConn(lost)
-		log.ZWarn(c.ctx, "readPump closed", c.closedErr)
+		log.ZWarn(c.connCtx(), "readPump closed", c.getClosedErr())
 	}()
 	connNum := 0
 	for {
 		select {
 		case <-ctx.Done():
-			c.closedErr = ctx.Err()
-			log.ZInfo(c.ctx, "readPump done, sdk logout.....")
+			c.setClosedErr(ctx.Err())
+			log.ZInfo(c.connCtx(), "readPump done, sdk logout.....")
 			return
 		case <-fgCtx.Done():
-			c.closedErr = context.Cause(fgCtx)
-			log.ZInfo(c.ctx, "SDK transitioning from foreground to background, read message goroutine ended.")
+			c.setClosedErr(context.Cause(fgCtx))
+			log.ZInfo(c.connCtx(), "SDK transitioning from foreground to background, read message goroutine ended.")
 			return
 		default:
 		}
 		ctx = ccontext.WithOperationID(ctx, utils.OperationIDGenerator())
 		needRecon, err := c.reConn(ctx, &connNum)
 		if !needRecon {
-			c.closedErr = err
+			c.setClosedErr(err)
 			return
 		}
 		if err != nil {
-			log.ZWarn(c.ctx, "reConn", err)
+			log.ZWarn(c.connCtx(), "reConn", err)
 			c.waitReconnect(ctx, fgCtx)
 			continue
 		}
@@ -283,7 +286,7 @@ func (c *LongConnMgr) readPump(ctx context.Context, fgCtx context.Context) {
 		_ = c.conn.SetReadDeadline(pongWait)
 		messageType, message, err := c.conn.ReadMessage()
 		if err != nil {
-			log.ZError(c.ctx, "readMessage err", err, "goroutine ID:", getGoroutineID(), "addr", c.conn.LocalAddr())
+			log.ZError(c.connCtx(), "readMessage err", err, "goroutine ID:", getGoroutineID(), "addr", c.conn.LocalAddr())
 			_ = c.closeConn(lost)
 			cliconf.ClearConfig()
 			c.sub.onConnClosed(err)
@@ -301,14 +304,14 @@ func (c *LongConnMgr) readPump(ctx context.Context, fgCtx context.Context) {
 				continue
 			}
 			if err != nil {
-				c.closedErr = err
+				c.setClosedErr(err)
 				return
 			}
 		case MessageText:
-			c.closedErr = ErrNotSupportMessageProtocol
+			c.setClosedErr(ErrNotSupportMessageProtocol)
 			return
 		case CloseMessage:
-			c.closedErr = ErrClientClosed
+			c.setClosedErr(ErrClientClosed)
 			return
 		default:
 		}
@@ -359,8 +362,8 @@ func (c *LongConnMgr) writePump(ctx context.Context) {
 		}
 		select {
 		case <-ctx.Done():
-			c.closedErr = ctx.Err()
-			log.ZInfo(c.ctx, "writePump done, sdk logout.....")
+			c.setClosedErr(ctx.Err())
+			log.ZInfo(c.connCtx(), "writePump done, sdk logout.....")
 			return
 		case message := <-c.send:
 			c.processIncomingMessage(textLane, mediaLane, message)
@@ -407,7 +410,7 @@ func (c *LongConnMgr) handleLaneTimeout(lane *laneState) {
 	lane.expected++
 	for !c.flushLane(lane) {
 		lane.expected++
-		log.ZDebug(c.ctx, "not flushed, add expected seq")
+		log.ZDebug(c.connCtx(), "not flushed, add expected seq")
 	}
 }
 
@@ -448,7 +451,7 @@ func (c *LongConnMgr) dispatchMessage(message Message) {
 	if message.Resp == nil { // see SkipSendOrder
 		return
 	}
-	log.ZDebug(c.ctx, "writePump recv message", "reqIdentifier", message.Message.ReqIdentifier,
+	log.ZDebug(c.connCtx(), "writePump recv message", "reqIdentifier", message.Message.ReqIdentifier,
 		"operationID", message.Message.OperationID, "sendID", message.Message.SendID)
 	resp, err := c.sendAndWaitResp(&message.Message)
 	if err != nil {
@@ -461,7 +464,7 @@ func (c *LongConnMgr) dispatchMessage(message Message) {
 			resp.ErrCode = code.Code()
 			resp.ErrMsg = code.Msg()
 		} else {
-			log.ZError(c.ctx, "writeBinaryMsgAndRetry failed", err, "wsReq", message.Message)
+			log.ZError(c.connCtx(), "writeBinaryMsgAndRetry failed", err, "wsReq", message.Message)
 		}
 
 		if err == errAnswerLost && message.Message.ReqIdentifier == constant.SendMsg {
@@ -472,7 +475,7 @@ func (c *LongConnMgr) dispatchMessage(message Message) {
 		}
 	}
 	if nErr := c.Syncer.notifyCh(message.Resp, resp, 1); nErr != nil {
-		log.ZError(c.ctx, "TriggerCmdNewMsgCome failed", nErr, "wsResp", resp)
+		log.ZError(c.connCtx(), "TriggerCmdNewMsgCome failed", nErr, "wsResp", resp)
 	}
 }
 
@@ -493,7 +496,7 @@ func (c *LongConnMgr) heartbeat(ctx context.Context, fgCtx context.Context) {
 		if c.IsConnected() {
 			addr = c.conn.LocalAddr()
 		}
-		log.ZWarn(c.ctx, "heartbeat closed", nil, "heartbeat", "heartbeat done sdk logout.....", "addr", addr)
+		log.ZWarn(c.connCtx(), "heartbeat closed", nil, "heartbeat", "heartbeat done sdk logout.....", "addr", addr)
 	}()
 	for {
 		var addr string
@@ -506,8 +509,8 @@ func (c *LongConnMgr) heartbeat(ctx context.Context, fgCtx context.Context) {
 			log.ZInfo(ctx, "heartbeat done sdk logout.....")
 			return
 		case <-fgCtx.Done():
-			c.closedErr = context.Cause(fgCtx)
-			log.ZInfo(c.ctx, "SDK transitioning from foreground to background, heartbeat goroutine ended.")
+			c.setClosedErr(context.Cause(fgCtx))
+			log.ZInfo(c.connCtx(), "SDK transitioning from foreground to background, heartbeat goroutine ended.")
 			return
 		case <-ticker.C:
 			log.ZInfo(ctx, "sendPingMessage", "goroutine ID:", getGoroutineID(), "addr", addr)
@@ -623,8 +626,8 @@ func (c *LongConnMgr) writeBinaryMsgAndRetry(msg *GeneralWsReq) (chan *GeneralWs
 	for i := 0; i < maxReconnectAttempts; i++ {
 		lost, err := c.writeBinaryMsgOnConn(*msg)
 		if err != nil {
-			log.ZError(c.ctx, "send binary message error", err, "message", msg)
-			c.closedErr = err
+			log.ZError(c.connCtx(), "send binary message error", err, "message", msg)
+			c.setClosedErr(err)
 			_ = c.close()
 			time.Sleep(time.Second * 1)
 			continue
@@ -660,7 +663,7 @@ func (c *LongConnMgr) writeBinaryMsg(req GeneralWsReq) error {
 
 func (c *LongConnMgr) writeSubInfo(subscribeUserID, unsubscribeUserID []string, lock bool) error {
 	opID := utils.OperationIDGenerator()
-	sCtx := ccontext.WithOperationID(c.ctx, opID)
+	sCtx := ccontext.WithOperationID(c.connCtx(), opID)
 	log.ZInfo(sCtx, "writeSubInfo start", "goroutine ID:", getGoroutineID())
 	subReq := sdkws.SubUserOnlineStatus{
 		SubscribeUserID:   subscribeUserID,
@@ -705,6 +708,30 @@ func (c *LongConnMgr) writeBinaryMsgNoLock(req GeneralWsReq) error {
 	}
 }
 
+func (c *LongConnMgr) connCtx() context.Context {
+	c.stateMu.Lock()
+	defer c.stateMu.Unlock()
+	return c.ctx
+}
+
+func (c *LongConnMgr) setConnCtx(ctx context.Context) {
+	c.stateMu.Lock()
+	defer c.stateMu.Unlock()
+	c.ctx = ctx
+}
+
+func (c *LongConnMgr) getClosedErr() error {
+	c.stateMu.Lock()
+	defer c.stateMu.Unlock()
+	return c.closedErr
+}
+
+func (c *LongConnMgr) setClosedErr(err error) {
+	c.stateMu.Lock()
+	defer c.stateMu.Unlock()
+	c.closedErr = err
+}
+
 func (c *LongConnMgr) close() error {
 	c.w.Lock()
 	defer c.w.Unlock()
@@ -716,7 +743,7 @@ func (c *LongConnMgr) closeNoLock() error {
 		return nil
 	}
 	c.connStatus = Closed
-	log.ZWarn(c.ctx, "conn closed", c.closedErr)
+	log.ZWarn(c.connCtx(), "conn closed", c.getClosedErr())
 	if c.lost != nil {
 		close(c.lost)
 		c.lost = nil
@@ -746,17 +773,17 @@ func (c *LongConnMgr) handleMessage(message []byte) error {
 		var decompressErr error
 		message, decompressErr = c.compressor.DecompressWithPool(message)
 		if decompressErr != nil {
-			log.ZError(c.ctx, "DeCompress failed", decompressErr, message)
+			log.ZError(c.connCtx(), "DeCompress failed", decompressErr, message)
 			return sdkerrs.ErrMsgDeCompression
 		}
 	}
 	var wsResp GeneralWsResp
 	err := c.encoder.Decode(message, &wsResp)
 	if err != nil {
-		log.ZError(c.ctx, "decodeBinaryWs err", err, "message", message)
+		log.ZError(c.connCtx(), "decodeBinaryWs err", err, "message", message)
 		return sdkerrs.ErrMsgDecodeBinaryWs
 	}
-	ctx := context.WithValue(c.ctx, "operationID", wsResp.OperationID)
+	ctx := context.WithValue(c.connCtx(), "operationID", wsResp.OperationID)
 	log.ZInfo(ctx, "recv msg", "errCode", wsResp.ErrCode, "errMsg", wsResp.ErrMsg,
 		"reqIdentifier", wsResp.ReqIdentifier)
 	switch wsResp.ReqIdentifier {
@@ -867,7 +894,7 @@ func (c *LongConnMgr) writeConnFirstSubMsg(ctx context.Context) error {
 }
 
 func (c *LongConnMgr) callbackUserOnlineChange(users map[string][]int32) {
-	log.ZDebug(c.ctx, "#### ===> callbackUserOnlineChange", "users", users)
+	log.ZDebug(c.connCtx(), "#### ===> callbackUserOnlineChange", "users", users)
 	if len(users) == 0 {
 		return
 	}
@@ -982,18 +1009,17 @@ func (c *LongConnMgr) reConn(ctx context.Context, num *int) (needRecon bool, err
 		log.ZError(ctx, "first write user online sub info error", err)
 		ccontext.GetApiErrCodeCallback(ctx).OnError(ctx, err)
 		c.listener().OnConnectFailed(sdkerrs.NetworkError, err.Error())
-		c.closedErr = err
+		c.setClosedErr(err)
 		_ = c.close()
 		return true, err
 	}
 	c.listener().OnConnectSuccess()
 	c.sub.onConnSuccess()
-	c.ctx = newContext(c.conn.LocalAddr())
-	c.ctx = context.WithValue(ctx, "ConnContext", c.ctx)
+	c.setConnCtx(context.WithValue(ctx, "ConnContext", newContext(c.conn.LocalAddr())))
 	c.conn.SetPongHandler(c.pongHandler)
 	c.conn.SetPingHandler(c.pingHandler)
 	*num++
-	log.ZInfo(c.ctx, "long conn establish success", "localAddr", c.conn.LocalAddr(), "connNum", *num)
+	log.ZInfo(c.connCtx(), "long conn establish success", "localAddr", c.conn.LocalAddr(), "connNum", *num)
 	c.reconnectStrategy.Reset()
 	_ = common.DispatchConnected(ctx, c.pushMsgAndMaxSeqCh)
 	return true, nil
@@ -1039,7 +1065,7 @@ func (c *LongConnMgr) doBatch(ctxs []context.Context, msg *sdkws.PushMessages) {
 func (c *LongConnMgr) Close(ctx context.Context) {
 	if c.GetConnectionStatus() == Connected {
 		log.ZInfo(ctx, "network change conn close")
-		c.closedErr = errors.New("closed by client network change")
+		c.setClosedErr(errors.New("closed by client network change"))
 		err := c.close()
 		if err != nil {
 			log.ZWarn(ctx, "actively close err", err)
@@ -1071,7 +1097,7 @@ func (c *LongConnMgr) pingHandler(_ string) error {
 
 // when client send pong.
 func (c *LongConnMgr) pongHandler(appData string) error {
-	log.ZDebug(c.ctx, "server Pong Message Received", "appData", appData)
+	log.ZDebug(c.connCtx(), "server Pong Message Received", "appData", appData)
 	if err := c.conn.SetReadDeadline(pongWait); err != nil {
 		return err
 	}

@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"sync"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -28,48 +29,55 @@ import (
 
 type Default struct {
 	ConnType  int
+	mu        sync.Mutex // guards conn, which Dial replaces while other goroutines use it
 	conn      *websocket.Conn
 	isSetConf bool
 }
 
+func (d *Default) current() *websocket.Conn {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.conn
+}
+
 func (d *Default) SetReadDeadline(timeout time.Duration) error {
-	return d.conn.SetReadDeadline(time.Now().Add(timeout))
+	return d.current().SetReadDeadline(time.Now().Add(timeout))
 }
 
 func (d *Default) SetWriteDeadline(timeout time.Duration) error {
-	return d.conn.SetWriteDeadline(time.Now().Add(timeout))
+	return d.current().SetWriteDeadline(time.Now().Add(timeout))
 }
 
 func (d *Default) SetReadLimit(limit int64) {
-	d.conn.SetReadLimit(limit)
+	d.current().SetReadLimit(limit)
 
 }
 
 func (d *Default) SetPingHandler(handler PingPongHandler) {
-	d.conn.SetPingHandler(handler)
+	d.current().SetPingHandler(handler)
 }
 
 func (d *Default) SetPongHandler(handler PingPongHandler) {
-	d.conn.SetPongHandler(handler)
+	d.current().SetPongHandler(handler)
 }
 
 func (d *Default) LocalAddr() string {
-	return d.conn.LocalAddr().String()
+	return d.current().LocalAddr().String()
 }
 
 func NewWebSocket(connType int) *Default {
 	return &Default{ConnType: connType}
 }
 func (d *Default) Close() error {
-	return d.conn.Close()
+	return d.current().Close()
 }
 
 func (d *Default) WriteMessage(messageType int, message []byte) error {
-	return d.conn.WriteMessage(messageType, message)
+	return d.current().WriteMessage(messageType, message)
 }
 
 func (d *Default) ReadMessage() (int, []byte, error) {
-	return d.conn.ReadMessage()
+	return d.current().ReadMessage()
 }
 
 func (d *Default) Dial(urlStr string, req map[string]any) (*http.Response, error) {
@@ -80,14 +88,16 @@ func (d *Default) Dial(urlStr string, req map[string]any) (*http.Response, error
 	rawURL := fmt.Sprintf("%s?v=%s", urlStr, base64.RawURLEncoding.EncodeToString(reqData))
 	conn, httpResp, err := websocket.DefaultDialer.Dial(rawURL, nil)
 	if err == nil {
+		d.mu.Lock()
 		d.conn = conn
+		d.mu.Unlock()
 	}
 	return httpResp, err
 
 }
 
 func (d *Default) IsNil() bool {
-	if d.conn != nil {
+	if d.current() != nil {
 		return false
 	}
 	return true
